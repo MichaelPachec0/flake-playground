@@ -1,0 +1,229 @@
+From 67cd49a2cb3b192a99517a29f8258ab217f83a99 Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Tue, 3 Nov 2026 06:52:34 -0800
+Subject: [PATCH 3/3] feat: add damage_tracking option
+
+damage_tracking yes|no|log (default yes) controls partial damage reporting.
+no restores full-surface damage on every frame. log adds a once-per-second
+stderr summary (frames, rects, full frames and last reason, damaged area).
+KITTY_DAMAGE overrides the option. Read live, so load-config applies it
+without a restart. Option code regenerated with gen/config.py.
+---
+ kitty/damage.c                 |  2 +-
+ kitty/damage.h                 |  2 --
+ kitty/data-types.h             |  1 +
+ kitty/options/definition.py    | 23 +++++++++++++++++++++++
+ kitty/options/parse.py         |  8 ++++++++
+ kitty/options/to-c-generated.h | 15 +++++++++++++++
+ kitty/options/to-c.h           | 11 +++++++++++
+ kitty/options/types.py         |  3 +++
+ kitty/state.h                  |  1 +
+ kitty_tests/damage.py          |  9 +++++++++
+ 10 files changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/kitty/damage.c b/kitty/damage.c
+index 841e9f71a..162facad3 100644
+--- a/kitty/damage.c
++++ b/kitty/damage.c
+@@ -124,7 +124,7 @@ damage_mode(void) {
+         }
+     }
+     if (env_mode >= 0) return (DamageMode)env_mode;
+-    return DAMAGE_MODE_YES; // Task 6 replaces this line with OPT(damage_tracking)
++    return OPT(damage_tracking);
+ }
+ 
+ void
+diff --git a/kitty/damage.h b/kitty/damage.h
+index fdf65669b..01fb7bc6a 100644
+--- a/kitty/damage.h
++++ b/kitty/damage.h
+@@ -9,8 +9,6 @@
+ 
+ #define DAMAGE_MAX_RECTS 32
+ 
+-typedef enum { DAMAGE_MODE_YES, DAMAGE_MODE_NO, DAMAGE_MODE_LOG } DamageMode;
+-
+ typedef struct {
+     uint64_t *pending, *presented;
+     unsigned count;
+diff --git a/kitty/data-types.h b/kitty/data-types.h
+index 2d4623f5e..124d1ca55 100644
+--- a/kitty/data-types.h
++++ b/kitty/data-types.h
+@@ -146,6 +146,7 @@ typedef enum {
+     SCROLLBAR_ON_SCROLL_OR_HOVER,
+     SCROLLBAR_ALWAYS
+ } ScrollbarVisibilityPolicy;
++typedef enum { DAMAGE_MODE_YES, DAMAGE_MODE_NO, DAMAGE_MODE_LOG } DamageMode;
+ typedef enum { PROGRESS_BAR_HIDDEN, PROGRESS_BAR_LEFT, PROGRESS_BAR_RIGHT, PROGRESS_BAR_TOP, PROGRESS_BAR_BOTTOM } ProgressBarPosition;
+ typedef enum { PROGRESS_STATE_UNSET, PROGRESS_STATE_SET, PROGRESS_STATE_ERROR, PROGRESS_STATE_INDETERMINATE, PROGRESS_STATE_PAUSED } ProgressBarState;
+ typedef enum { TILING, SCALED, MIRRORED, CLAMPED, CENTER_CLAMPED, CENTER_SCALED } BackgroundImageLayout;
+diff --git a/kitty/options/definition.py b/kitty/options/definition.py
+index f82517150..26589b96d 100644
+--- a/kitty/options/definition.py
++++ b/kitty/options/definition.py
+@@ -1569,6 +1569,29 @@
+ some slight input latency. If so, set this to :code:`no`.
+ """,
+ )
++
++opt(
++    'damage_tracking',
++    'yes',
++    ctype='damage_tracking',
++    choices=('yes', 'no', 'log'),
++    long_text="""
++Tell the compositor which parts of the window changed in each frame, instead of
++the whole window. kitty still draws every frame in full; only the hint to the
++compositor changes, so the compositor can skip recompositing unchanged areas.
++This lowers compositor GPU load for windows that update often, for example
++progress output or animated TUIs. Only has an effect on Wayland with EGL
++contexts that support EGL_KHR_swap_buffers_with_damage or
++EGL_EXT_swap_buffers_with_damage. :code:`no` always reports the whole window
++(the old behaviour). :code:`log` is like :code:`yes` and also prints a
++once-per-second summary to stderr: frames, rects, frames with full damage and
++the last reason, and the damaged share of the window area. To verify, run with
++:code:`WAYLAND_DEBUG=client` and look at the :code:`damage_buffer` requests,
++or use your compositor's damage visualiser. The environment variable
++:code:`KITTY_DAMAGE` (:code:`yes`, :code:`no` or :code:`log`) overrides this
++option.
++""",
++)
+ egr()  # }}}
+ 
+ 
+diff --git a/kitty/options/parse.py b/kitty/options/parse.py
+index 8815bc483..897bfd743 100644
+--- a/kitty/options/parse.py
++++ b/kitty/options/parse.py
+@@ -965,6 +965,14 @@ def cursor_underline_thickness(self, val: str, ans: dict[str, typing.Any]) -> No
+     def custom_shaders(self, val: str, ans: dict[str, typing.Any]) -> None:
+         ans['custom_shaders'] = custom_shaders(val)
+ 
++    def damage_tracking(self, val: str, ans: dict[str, typing.Any]) -> None:
++        val = val.lower()
++        if val not in self.choices_for_damage_tracking:
++            raise ValueError(f"The value {val} is not a valid choice for damage_tracking")
++        ans["damage_tracking"] = val
++
++    choices_for_damage_tracking = frozenset(('yes', 'no', 'log'))
++
+     def default_pointer_shape(self, val: str, ans: dict[str, typing.Any]) -> None:
+         val = val.lower()
+         if val not in self.choices_for_default_pointer_shape:
+diff --git a/kitty/options/to-c-generated.h b/kitty/options/to-c-generated.h
+index 7154bf15d..9f89e9911 100644
+--- a/kitty/options/to-c-generated.h
++++ b/kitty/options/to-c-generated.h
+@@ -823,6 +823,19 @@ convert_from_opts_sync_to_monitor(PyObject *py_opts, Options *opts) {
+     Py_DECREF(ret);
+ }
+ 
++static void
++convert_from_python_damage_tracking(PyObject *val, Options *opts) {
++    opts->damage_tracking = damage_tracking(val);
++}
++
++static void
++convert_from_opts_damage_tracking(PyObject *py_opts, Options *opts) {
++    PyObject *ret = PyObject_GetAttrString(py_opts, "damage_tracking");
++    if (ret == NULL) return;
++    convert_from_python_damage_tracking(ret, opts);
++    Py_DECREF(ret);
++}
++
+ static void
+ convert_from_python_enable_audio_bell(PyObject *val, Options *opts) {
+     opts->enable_audio_bell = PyObject_IsTrue(val);
+@@ -1718,6 +1731,8 @@ convert_opts_from_python_opts(PyObject *py_opts, Options *opts) {
+     if (PyErr_Occurred()) return false;
+     convert_from_opts_sync_to_monitor(py_opts, opts);
+     if (PyErr_Occurred()) return false;
++    convert_from_opts_damage_tracking(py_opts, opts);
++    if (PyErr_Occurred()) return false;
+     convert_from_opts_enable_audio_bell(py_opts, opts);
+     if (PyErr_Occurred()) return false;
+     convert_from_opts_visual_bell_duration(py_opts, opts);
+diff --git a/kitty/options/to-c.h b/kitty/options/to-c.h
+index 069e14df9..004810150 100644
+--- a/kitty/options/to-c.h
++++ b/kitty/options/to-c.h
+@@ -87,6 +87,17 @@ scrollbar(PyObject *src) {
+     return SCROLLBAR_ON_SCROLLED;
+ }
+ 
++static inline DamageMode
++damage_tracking(PyObject *src) {
++    const char *q = PyUnicode_AsUTF8(src);
++    if (!q) return DAMAGE_MODE_YES;
++    switch (q[0]) {
++        case 'n': return DAMAGE_MODE_NO;
++        case 'l': return DAMAGE_MODE_LOG;
++    }
++    return DAMAGE_MODE_YES;
++}
++
+ static inline ProgressBarPosition
+ progress_bar(PyObject *src) {
+     const char *q = PyUnicode_AsUTF8(src);
+diff --git a/kitty/options/types.py b/kitty/options/types.py
+index 1493c517b..234ba5c86 100644
+--- a/kitty/options/types.py
++++ b/kitty/options/types.py
+@@ -21,6 +21,7 @@
+ choices_for_allow_cloning = typing.Literal['yes', 'y', 'true', 'no', 'n', 'false', 'ask']
+ choices_for_allow_remote_control = typing.Literal['password', 'socket-only', 'socket', 'no', 'n', 'false', 'yes', 'y', 'true']
+ choices_for_background_image_layout = typing.Literal['mirror-tiled', 'scaled', 'tiled', 'clamped', 'centered', 'cscaled']
++choices_for_damage_tracking = typing.Literal['yes', 'no', 'log']
+ choices_for_default_pointer_shape = typing.Literal['arrow', 'beam', 'text', 'pointer', 'hand', 'help', 'wait', 'progress', 'crosshair', 'cell', 'vertical-text', 'move', 'e-resize', 'ne-resize', 'nw-resize', 'n-resize', 'se-resize', 'sw-resize', 's-resize', 'w-resize', 'ew-resize', 'ns-resize', 'nesw-resize', 'nwse-resize', 'zoom-in', 'zoom-out', 'alias', 'copy', 'not-allowed', 'no-drop', 'grab', 'grabbing']
+ choices_for_focus_follows_mouse = typing.Literal['no', 'n', 'false', 'y', 'yes', 'true', 'drop']
+ choices_for_hyperlink_target_position = typing.Literal['top', 'bottom', 'below', 'tooltip']
+@@ -352,6 +353,7 @@
+     'cursor_trail_start_threshold',
+     'cursor_underline_thickness',
+     'custom_shaders',
++    'damage_tracking',
+     'default_pointer_shape',
+     'detect_url_regex',
+     'detect_urls',
+@@ -583,6 +585,7 @@ class Options:
+     cursor_trail_start_threshold: tuple[int, int] = (2, 2)
+     cursor_underline_thickness: float = 2.0
+     custom_shaders: tuple[str, ...] = ()
++    damage_tracking: choices_for_damage_tracking = 'yes'
+     default_pointer_shape: choices_for_default_pointer_shape = 'beam'
+     detect_urls: bool = True
+     dim_opacity: float = 0.4
+diff --git a/kitty/state.h b/kitty/state.h
+index e2a2e667c..ad732f0a4 100644
+--- a/kitty/state.h
++++ b/kitty/state.h
+@@ -131,6 +131,7 @@ typedef struct Options {
+     bool force_ltr;
+     bool resize_in_steps;
+     bool sync_to_monitor;
++    DamageMode damage_tracking;
+     bool close_on_child_death;
+     // remap_modifier: modifier_remap[i] is the mask that the modifier at bit i
+     // is presented as, or 0 to leave it alone. modifier_remap_mask is the OR of
+diff --git a/kitty_tests/damage.py b/kitty_tests/damage.py
+index 6b8f8ff4c..50808b94a 100644
+--- a/kitty_tests/damage.py
++++ b/kitty_tests/damage.py
+@@ -39,3 +39,12 @@ def test_damage_rows_resize_dirties_everything(self):
+ 
+     def test_damage_rows_blank(self):
+         self.assertEqual(test_damage_rows([None, b'x'], [None, None]), [1])
++
++    def test_damage_tracking_option(self):
++        from kitty.options.parse import create_result_dict, parse_conf_item
++        for value in ('yes', 'no', 'log'):
++            ans = create_result_dict()
++            self.assertTrue(parse_conf_item('damage_tracking', value, ans))
++            self.assertEqual(ans['damage_tracking'], value)
++        from kitty.options.types import defaults
++        self.assertEqual(defaults.damage_tracking, 'yes')
+-- 
+2.56.0
+
