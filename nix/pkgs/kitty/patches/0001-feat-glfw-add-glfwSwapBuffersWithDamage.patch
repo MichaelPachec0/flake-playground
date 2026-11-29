@@ -1,4 +1,4 @@
-From e8ce6e5b78c98ebc48378a348be7f6e456fbcc0e Mon Sep 17 00:00:00 2001
+From a981ab087effcccce8d6dfa3ac29f5a2bf9905f0 Mon Sep 17 00:00:00 2001
 From: Michael Pacheco <git@michaelpacheco.org>
 Date: Tue, 3 Nov 2026 06:43:49 -0800
 Subject: [PATCH 1/3] feat(glfw): add glfwSwapBuffersWithDamage
@@ -136,10 +136,10 @@ index 3ab62075d..fe93d5949 100644
  
  } _GLFWlibraryEGL;
 diff --git a/glfw/glfw3.h b/glfw/glfw3.h
-index 6a10167af..d91e7dee4 100644
+index ecd94ebaa..6bdbc4d5c 100644
 --- a/glfw/glfw3.h
 +++ b/glfw/glfw3.h
-@@ -5699,6 +5699,18 @@ GLFWAPI GLFWwindow *glfwGetCurrentContext(void);
+@@ -5710,6 +5710,18 @@ GLFWAPI GLFWwindow *glfwGetCurrentContext(void);
   */
  GLFWAPI void glfwSwapBuffers(GLFWwindow *window);
  
@@ -159,7 +159,7 @@ index 6a10167af..d91e7dee4 100644
   *
   *  This function sets the swap interval for the current OpenGL or OpenGL ES
 diff --git a/glfw/internal.h b/glfw/internal.h
-index bf1bc993a..f43fad880 100644
+index 5aa690927..21ec17b91 100644
 --- a/glfw/internal.h
 +++ b/glfw/internal.h
 @@ -83,6 +83,7 @@ typedef struct _GLFWmutex _GLFWmutex;
@@ -179,10 +179,10 @@ index bf1bc993a..f43fad880 100644
      _GLFWextensionsupportedfun extensionSupported;
      _GLFWgetprocaddressfun getProcAddress;
 diff --git a/kitty/glfw-wrapper.c b/kitty/glfw-wrapper.c
-index 9c0c3daa7..02ea5f577 100644
+index 74bee79fe..c125dd9fd 100644
 --- a/kitty/glfw-wrapper.c
 +++ b/kitty/glfw-wrapper.c
-@@ -446,6 +446,9 @@ load_glfw(const char* path) {
+@@ -449,6 +449,9 @@ load_glfw(const char* path) {
      *(void **) (&glfwSwapBuffers_impl) = dlsym(handle, "glfwSwapBuffers");
      if (glfwSwapBuffers_impl == NULL) fail("Failed to load glfw function glfwSwapBuffers with error: %s", dlerror());
  
@@ -193,10 +193,10 @@ index 9c0c3daa7..02ea5f577 100644
      if (glfwSwapInterval_impl == NULL) fail("Failed to load glfw function glfwSwapInterval with error: %s", dlerror());
  
 diff --git a/kitty/glfw-wrapper.h b/kitty/glfw-wrapper.h
-index 86849e51b..b30668b16 100644
+index 62cb25b6c..b37a080f7 100644
 --- a/kitty/glfw-wrapper.h
 +++ b/kitty/glfw-wrapper.h
-@@ -2519,6 +2519,10 @@ typedef void (*glfwSwapBuffers_func)(GLFWwindow*);
+@@ -2528,6 +2528,10 @@ typedef void (*glfwSwapBuffers_func)(GLFWwindow*);
  GFW_EXTERN glfwSwapBuffers_func glfwSwapBuffers_impl;
  #define glfwSwapBuffers glfwSwapBuffers_impl
  

@@ -7,22 +7,26 @@
 #   nix run nixpkgs#nvfetcher -- -c nix/pkgs/kitty/nvfetcher.toml -o nix/pkgs/kitty/_sources
 #   git add -AN nix/pkgs/kitty/_sources
 #
-# PINNED, not tracking latest: the partial-damage patches are verified on
-# 0.50.0 only, and patch 0002 does not apply to 0.51.x (rejected hunks in
-# kitty/screen.h, kitty/state.c and kitty/shaders.c). The pin is a commit, not
-# the tag: upstream moved the v0.50.0 tag after the release, and this is the
-# commit it moved to. nvfetcher reuses `version` as the git rev, so the
-# release number is carried separately in passthru.release.
+# Tracks the latest stable release: use_latest_release reads GitHub's
+# /releases/latest, which never returns a prerelease. A release the local
+# patches no longer apply to fails update-kitty.yml, which then commits
+# nothing, so _sources stays on the last release that built.
 #
-# To track the latest stable release once the patches are rebased, replace
-# the src.manual and passthru lines with:
-#   src.github = "kovidgoyal/kitty"
-#   src.use_latest_release = true
-# Keep the "v" of the tag (no src.prefix): the tag is the git rev, and
-# overlay.nix strips the "v" for the version. nvfetcher pins only the source;
-# the Go modules hash lives in ./go-modules.hash and update-kitty.yml
-# recomputes it with scripts/heal-pnpm-hash.sh.
+# Keep the "v" of the tag (no src.prefix): nvfetcher has no rev template for
+# fetch.github and reuses `version` as the git rev. overlay.nix strips the "v"
+# for the version. Upstream has moved a release tag after the fact (v0.50.0);
+# the source hash is fixed, so that shows up as a hash mismatch in the fetch.
+#
+# To hold a commit instead (patches not yet rebased onto a new release),
+# replace the two src lines with
+#   src.manual = "<commit>"
+#   passthru = { release = "<release number>" }
+# overlay.nix takes the version from passthru.release when it is set.
+#
+# nvfetcher pins only the source; the Go modules hash lives in
+# ./go-modules.hash and update-kitty.yml recomputes it with
+# scripts/heal-pnpm-hash.sh.
 [kitty]
-src.manual = "bb1aca6f279f1a5cfa3edd765a71650fe91b6472"
+src.github = "kovidgoyal/kitty"
+src.use_latest_release = true
 fetch.github = "kovidgoyal/kitty"
-passthru = { release = "0.50.0" }

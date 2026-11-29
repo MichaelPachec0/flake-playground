@@ -1,4 +1,4 @@
-From a4c63a9571db63b59e350a4a022151839b6af1af Mon Sep 17 00:00:00 2001
+From acb32e9071d1130d601fe3eb445b8d9b5c4ce928 Mon Sep 17 00:00:00 2001
 From: Michael Pacheco <git@michaelpacheco.org>
 Date: Tue, 3 Nov 2026 06:50:40 -0800
 Subject: [PATCH 2/3] feat: report partial damage to the compositor
@@ -86,7 +86,7 @@ scrolled-back split next to the spinner, damage is one row per frame
  create mode 100644 kitty_tests/damage.py
 
 diff --git a/kitty/child-monitor.c b/kitty/child-monitor.c
-index 858c57b5b..15974dbe1 100644
+index 1b24da100..db85bd31d 100644
 --- a/kitty/child-monitor.c
 +++ b/kitty/child-monitor.c
 @@ -11,6 +11,8 @@
@@ -98,7 +98,7 @@ index 858c57b5b..15974dbe1 100644
  #include <termios.h>
  #include <unistd.h>
  #include <fcntl.h>
-@@ -931,7 +933,10 @@ prepare_to_render_os_window(
+@@ -941,7 +943,10 @@ prepare_to_render_os_window(
      *all_windows_have_same_bg = true;
      *num_visible_windows = 0;
      color_type first_window_bg = 0;
@@ -110,7 +110,7 @@ index 858c57b5b..15974dbe1 100644
      for (unsigned int i = 0; i < tab->num_windows; i++) {
          Window *w = tab->windows + i;
  #define WD w->render_data
-@@ -1096,6 +1101,178 @@ thumbnail_callback(OSWindow *os_window) {
+@@ -1125,6 +1130,178 @@ thumbnail_callback(OSWindow *os_window) {
  #undef tc
  }
  
@@ -289,7 +289,7 @@ index 858c57b5b..15974dbe1 100644
  static void
  render_prepared_os_window(
      OSWindow *os_window,
-@@ -1105,6 +1282,7 @@ render_prepared_os_window(
+@@ -1134,6 +1311,7 @@ render_prepared_os_window(
      bool all_windows_have_same_bg,
      monotonic_t now) {
      Tab *tab = os_window->tabs + os_window->active_tab;
@@ -297,7 +297,7 @@ index 858c57b5b..15974dbe1 100644
      setup_os_window_for_rendering(os_window, tab, NULL, true, now);
      BorderRects *br = &tab->border_rects;
      draw_borders(br->vao_idx, br->num_border_rects, br->rect_buf, br->is_dirty, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
-@@ -1130,11 +1308,78 @@ render_prepared_os_window(
+@@ -1159,11 +1337,78 @@ render_prepared_os_window(
      }
      draw_rounded_borders(br, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
      setup_os_window_for_rendering(os_window, tab, active_window, false, now);
@@ -377,7 +377,7 @@ index 858c57b5b..15974dbe1 100644
      os_window->last_active_tab = os_window->active_tab;
      os_window->last_num_tabs = os_window->num_tabs;
      os_window->last_active_window_id = active_window_id;
-@@ -1162,6 +1407,7 @@ bool
+@@ -1191,6 +1436,7 @@ bool
  render_os_window(OSWindow *w, monotonic_t now, bool scan_for_animated_images) {
      if (!w->num_tabs) return false;
      if (!should_os_window_be_rendered(w) && global_state.thumbnail_callback.os_window != w->id) {
@@ -677,10 +677,10 @@ index 7623609b6..59dfb3228 100644
      CellAttrs a;
  #define s(name, attr)                                                 \
 diff --git a/kitty/fast_data_types.pyi b/kitty/fast_data_types.pyi
-index 42c792aa2..61feebb0f 100644
+index 407a62c7a..cebdefb7c 100644
 --- a/kitty/fast_data_types.pyi
 +++ b/kitty/fast_data_types.pyi
-@@ -1723,3 +1723,6 @@ def request_callback_with_thumbnail(
+@@ -1772,3 +1772,6 @@ def request_callback_with_thumbnail(
  ) -> None: ...
  def png_from_32bit_rgba_data(data: bytes, width: int, height: int, flip_vertically: bool = False) -> bytes: ...
  def set_uint_at_address(address: int, value: int) -> None: ...
@@ -688,7 +688,7 @@ index 42c792aa2..61feebb0f 100644
 +def test_damage_list(fb_w: int, fb_h: int, rects: list[tuple[int, int, int, int]]) -> tuple[bool, str, list[tuple[int, int, int, int]]]: ...
 +def test_damage_rows(before: list[bytes | None], after: list[bytes | None]) -> list[int]: ...
 diff --git a/kitty/glfw.c b/kitty/glfw.c
-index 04068a54e..1767eafc2 100644
+index d2d424389..775da8be9 100644
 --- a/kitty/glfw.c
 +++ b/kitty/glfw.c
 @@ -381,7 +381,7 @@ cocoa_out_of_sequence_render(OSWindow *window) {
@@ -700,7 +700,7 @@ index 04068a54e..1767eafc2 100644
      }
      window->needs_render = true;
  }
-@@ -3290,12 +3290,24 @@ is_mouse_hidden(OSWindow *w) {
+@@ -3313,12 +3313,24 @@ is_mouse_hidden(OSWindow *w) {
  }
  
  
@@ -732,7 +732,7 @@ index 04068a54e..1767eafc2 100644
  
  void
 diff --git a/kitty/graphics.c b/kitty/graphics.c
-index 808601bdc..e8c517382 100644
+index 7388c670a..02170b901 100644
 --- a/kitty/graphics.c
 +++ b/kitty/graphics.c
 @@ -1962,6 +1962,7 @@ update_current_frame(GraphicsManager *self, Image *img, const CoalescedFrameData
@@ -743,7 +743,7 @@ index 808601bdc..e8c517382 100644
  }
  
  static bool
-@@ -3196,6 +3197,12 @@ void
+@@ -3201,6 +3202,12 @@ void
  grman_mark_layers_dirty(GraphicsManager *self) {
      set_layers_dirty(self);
  }
@@ -757,7 +757,7 @@ index 808601bdc..e8c517382 100644
  grman_set_window_id(GraphicsManager *self, id_type id) {
      self->window_id = id;
 diff --git a/kitty/graphics.h b/kitty/graphics.h
-index 0e2475a4c..6c42b672e 100644
+index 12872cfc1..895e64d47 100644
 --- a/kitty/graphics.h
 +++ b/kitty/graphics.h
 @@ -169,6 +169,8 @@ typedef struct {
@@ -769,19 +769,19 @@ index 0e2475a4c..6c42b672e 100644
      // The number of images below MIN_ZINDEX / 2, then the number of refs between MIN_ZINDEX / 2 and -1 inclusive, then the number of refs above 0 inclusive.
      size_t num_of_below_refs, num_of_negative_refs, num_of_positive_refs;
      // The number of visible refs to indexed color images
-@@ -272,6 +274,7 @@ bool image_path_to_bitmap(const char *path, uint8_t **data, unsigned int *width,
- bool scan_active_animations(GraphicsManager *self, const monotonic_t now, monotonic_t *minimum_gap, bool os_window_context_set);
+@@ -273,6 +275,7 @@ bool scan_active_animations(GraphicsManager *self, const monotonic_t now, monoto
  void grman_pause_rendering(GraphicsManager *self, GraphicsManager *dest);
+ PyObject *grman_render_data_as_python(GraphicsManager *self);
  void grman_mark_layers_dirty(GraphicsManager *self);
 +bool grman_take_damage_dirty(GraphicsManager *self);
  void grman_set_window_id(GraphicsManager *self, id_type id);
  bool grman_has_images(GraphicsManager *self);
  GraphicsRenderData grman_render_data(GraphicsManager *self);
 diff --git a/kitty/screen.c b/kitty/screen.c
-index 58ee8c83e..1e71bb43f 100644
+index 683c54a18..8c30a654f 100644
 --- a/kitty/screen.c
 +++ b/kitty/screen.c
-@@ -798,6 +798,9 @@ dealloc(Screen *self) {
+@@ -967,6 +967,9 @@ dealloc(Screen *self) {
      Py_CLEAR(self->alt_linebuf);
      Py_CLEAR(self->historybuf);
      Py_CLEAR(self->color_profile);
@@ -791,7 +791,7 @@ index 58ee8c83e..1e71bb43f 100644
      Py_CLEAR(self->marker);
      PyMem_Free(self->overlay_line.cpu_cells);
      PyMem_Free(self->overlay_line.gpu_cells);
-@@ -3842,6 +3845,7 @@ screen_pause_rendering(Screen *self, bool pause, int for_in_ms) {
+@@ -4152,6 +4155,7 @@ screen_pause_rendering(Screen *self, bool pause, int for_in_ms) {
          self->selections.last_rendered_count = SIZE_MAX;
          self->url_ranges.last_rendered_count = SIZE_MAX;
          self->extra_cursors.dirty = true;
@@ -799,7 +799,7 @@ index 58ee8c83e..1e71bb43f 100644
          // free grman data
          grman_pause_rendering(NULL, self->paused_rendering.grman);
          // free extra cursors
-@@ -4139,6 +4143,10 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+@@ -4449,6 +4453,10 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
              // The GPU buffer was invalidated so every row must be written. The
              // paused linebuf has exactly render_lines_for_screen() rows.
              const index_type row_offset = self->paused_rendering.pixel_scroll;
@@ -810,7 +810,7 @@ index 58ee8c83e..1e71bb43f 100644
              for (index_type y = 0; y < linebuf->ynum; y++) {
                  linebuf_init_line(linebuf, y);
                  if (linebuf->line->attrs.has_dirty_text) {
-@@ -4150,6 +4158,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+@@ -4460,6 +4468,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
                      linebuf_mark_line_clean(linebuf, y);
                  }
                  update_line_data(linebuf->line, y, address);
@@ -818,7 +818,7 @@ index 58ee8c83e..1e71bb43f 100644
              }
          }
          return;
-@@ -4163,6 +4172,8 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+@@ -4472,6 +4481,8 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
      self->scroll_changed = false;
      const unsigned int render_lines = render_lines_for_screen(self);
      const int render_row_offset = pixel_scroll_enabled(self);
@@ -827,7 +827,7 @@ index 58ee8c83e..1e71bb43f 100644
      Line line = {.text_cache = self->text_cache};
      for (unsigned int render_row = 0; render_row < render_lines; render_row++) {
          const int virtual_y = (int)render_row - render_row_offset;
-@@ -4171,6 +4182,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+@@ -4480,6 +4491,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
          Line *linep = render_line_for_virtual_y(self, virtual_y, &line, &lnum, &is_history);
          if (linep == NULL) {
              update_line_data_blank(self->columns, render_row, address);
@@ -835,7 +835,7 @@ index 58ee8c83e..1e71bb43f 100644
              continue;
          }
          if (is_history) {
-@@ -4192,8 +4204,10 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+@@ -4501,8 +4513,10 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
              }
          }
          update_line_data(linep, render_row, address);
@@ -847,7 +847,7 @@ index 58ee8c83e..1e71bb43f 100644
              linebuf_init_line(self->linebuf, self->overlay_line.ynum);
              render_overlay_line(self, self->linebuf->line, fonts_data);
 diff --git a/kitty/screen.h b/kitty/screen.h
-index 0a3a586de..715adc78e 100644
+index 01dd6bbf2..bd6f207f7 100644
 --- a/kitty/screen.h
 +++ b/kitty/screen.h
 @@ -11,6 +11,7 @@
@@ -858,10 +858,10 @@ index 0a3a586de..715adc78e 100644
  
  typedef enum ScrollTypes { SCROLL_LINE = -999999, SCROLL_PAGE, SCROLL_FULL } ScrollType;
  
-@@ -139,6 +140,26 @@ typedef struct {
-         CursorRenderInfo cursor;
-     } last_rendered;
-     bool is_dirty, scroll_changed, reload_all_gpu_data, sgr_blink_was_used;
+@@ -147,6 +148,26 @@ typedef struct {
+     // alternate ([1]) screen, which only happens when scrolling down, used to
+     // avoid scanning for them on every linefeed
+     bool multiline_chars_cut_off_at_bottom[2];
 +    // Partial damage reporting (damage.h). Row hashes of what was uploaded to
 +    // the GPU; *_presented values are what the last presented frame showed.
 +    DamageRows damage_rows;
@@ -886,7 +886,7 @@ index 0a3a586de..715adc78e 100644
      Savepoint main_savepoint, alt_savepoint;
      PyObject *callbacks, *test_child;
 diff --git a/kitty/shaders.c b/kitty/shaders.c
-index 133e326b0..d740c87a7 100644
+index 72c50ac26..3777070c1 100644
 --- a/kitty/shaders.c
 +++ b/kitty/shaders.c
 @@ -18,6 +18,7 @@
@@ -897,7 +897,7 @@ index 133e326b0..d740c87a7 100644
  
  enum {
      CELL_PROGRAM,
-@@ -1340,6 +1341,35 @@ cell_update_uniform_block(
+@@ -1347,6 +1348,35 @@ cell_update_uniform_block(
      return default_bg;
  }
  
@@ -933,7 +933,7 @@ index 133e326b0..d740c87a7 100644
  static bool
  cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_data) {
      size_t sz;
-@@ -1365,6 +1395,7 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
+@@ -1372,6 +1402,7 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
          changed = true;                                                                                \
      }
  
@@ -941,7 +941,7 @@ index 133e326b0..d740c87a7 100644
      if (screen->paused_rendering.expires_at) {
          if (!screen->paused_rendering.cell_data_updated) update_cell_data;
      } else if (screen->reload_all_gpu_data || screen->scroll_changed || screen->is_dirty || screen_resized || (disable_ligatures && cursor_pos_changed))
-@@ -1374,11 +1405,13 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
+@@ -1381,22 +1412,29 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
      {                                                                                       \
          const unsigned int render_lines = render_lines_for_screen(screen);                  \
          sz = (size_t)render_lines * screen->columns;                                        \
@@ -956,27 +956,25 @@ index 133e326b0..d740c87a7 100644
 +        if (selection_rows_changed(screen)) changed = true;                                 \
      }
  
- #define update_graphics_data(grman)             \
-@@ -1398,12 +1431,17 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
+     if (screen->paused_rendering.expires_at) {
          if (!screen->paused_rendering.cell_data_updated) {
              update_selection_data;
-             update_graphics_data(screen->paused_rendering.grman);
+             screen_update_graphics_layers(screen);
 +            screen->damage_full = true;
          }
 +        // An image frame change uploads a texture without dirtying the layers
 +        if (screen->grman && grman_take_damage_dirty(screen->grman)) screen->damage_full = true;
          screen->paused_rendering.cell_data_updated = true;
-         screen->last_rendered.scrolled_by = screen->paused_rendering.scrolled_by;
      } else {
          if (screen->reload_all_gpu_data || screen_resized || screen_is_selection_dirty(screen)) update_selection_data;
--        if (update_graphics_data(screen->grman)) changed = true;
-+        if (update_graphics_data(screen->grman)) { changed = true; screen->damage_full = true; }
+-        if (screen_update_graphics_layers(screen)) changed = true;
++        if (screen_update_graphics_layers(screen)) { changed = true; screen->damage_full = true; }
 +        // An image frame change uploads a texture without dirtying the layers
 +        if (screen->grman && grman_take_damage_dirty(screen->grman)) screen->damage_full = true;
-         screen->last_rendered.scrolled_by = screen->scrolled_by;
      }
+     screen->last_rendered.scrolled_by = rendered_scrolled_by(screen);
  #undef update_selection_data
-@@ -1796,6 +1834,7 @@ draw_hyperlink_target_tooltip(const UIRenderData *ui, Viewport rect, PyObject *u
+@@ -1780,6 +1818,7 @@ draw_hyperlink_target_tooltip(const UIRenderData *ui, Viewport rect, PyObject *u
  static void
  draw_hyperlink_target(const UIRenderData *ui) {
      if (!has_hyperlink_target(ui->os_window, ui->window, ui->screen)) return;
@@ -984,7 +982,7 @@ index 133e326b0..d740c87a7 100644
      Screen *screen = ui->screen;
      Window *window = ui->window;
      Viewport rect = window_bar_rect(ui);
-@@ -1830,6 +1869,7 @@ has_window_number(Window *w, Screen *screen) {
+@@ -1814,6 +1853,7 @@ has_window_number(Window *w, Screen *screen) {
  static void
  draw_window_number(const UIRenderData *ui) {
      if (!has_window_number(ui->window, ui->screen)) return;
@@ -992,7 +990,7 @@ index 133e326b0..d740c87a7 100644
      unsigned title_bar_height = 0, requested_height = ui->screen_height;
      if (ui->window->title && PyUnicode_Check(ui->window->title) && (requested_height > (ui->cell_height + 1) * 2)) {
          title_bar_height = render_a_bar(ui, &ui->window->title_bar_data, ui->window->title, window_bar_rect(ui));
-@@ -2571,6 +2611,46 @@ draw_cells(
+@@ -2553,6 +2593,46 @@ draw_cells(
                                                                                                                                      : inactive_text_alpha);
      float bg_alpha = effective_os_window_alpha(os_window);
  
@@ -1040,7 +1038,7 @@ index 133e326b0..d740c87a7 100644
          srd->vao_idx, screen, uniform_buffer, color_table_buffer, &screen->cursor_render_info, os_window, current_inactive_text_alpha, bg_alpha);
      set_cell_uniforms(screen->reload_all_gpu_data);
 diff --git a/kitty/state.c b/kitty/state.c
-index 2a070f87a..05dbefef8 100644
+index d6294622e..678aa8811 100644
 --- a/kitty/state.c
 +++ b/kitty/state.c
 @@ -366,7 +366,11 @@ set_window_logo(Window *w, const char *path, const ImageAnchorPosition pos, floa
@@ -1056,7 +1054,7 @@ index 2a070f87a..05dbefef8 100644
      return ok;
  }
  
-@@ -1157,6 +1161,7 @@ PYWRAP1(set_options) {
+@@ -1206,6 +1210,7 @@ PYWRAP1(set_options) {
      push_modifier_remap_to_glfw();
      Py_XDECREF(global_state.options_object);
      global_state.options_object = Py_NewRef(opts);
@@ -1064,7 +1062,7 @@ index 2a070f87a..05dbefef8 100644
      Py_RETURN_NONE;
  }
  
-@@ -1377,6 +1382,7 @@ PYWRAP1(change_background_opacity) {
+@@ -1436,6 +1441,7 @@ PYWRAP1(change_background_opacity) {
      WITH_OS_WINDOW(os_window_id)
      os_window->background_opacity.alpha = opacity;
      if (!os_window->redraw_count) os_window->redraw_count++;
@@ -1072,7 +1070,7 @@ index 2a070f87a..05dbefef8 100644
      set_os_window_chrome(os_window); // on macOS titlebar opacity can depend on background_opacity
      Py_RETURN_TRUE;
      END_WITH_OS_WINDOW
-@@ -1638,6 +1644,7 @@ PYWRAP0(get_boss) {
+@@ -1698,6 +1704,7 @@ PYWRAP0(get_boss) {
  }
  
  PYWRAP0(apply_options_update) {
@@ -1080,15 +1078,15 @@ index 2a070f87a..05dbefef8 100644
      for (size_t o = 0; o < global_state.num_os_windows; o++) {
          OSWindow *os_window = global_state.os_windows + o;
          get_platform_dependent_config_values(os_window->handle);
-@@ -1705,6 +1712,7 @@ PYWRAP1(patch_global_colors) {
+@@ -1772,6 +1779,7 @@ PYWRAP1(patch_global_colors) {
          if (OPT(url_color) != prev_url_color) mark_all_color_profiles_dirty();
      }
-     if (PyErr_Occurred()) return NULL;
+ #undef P
 +    damage_invalidate_all();
      Py_RETURN_NONE;
  }
  
-@@ -1842,6 +1850,7 @@ pyset_background_image(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
+@@ -1909,6 +1917,7 @@ pyset_background_image(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
          END_WITH_OS_WINDOW
      }
      if (bgimage) free_bgimage(&bgimage, true);
@@ -1097,7 +1095,7 @@ index 2a070f87a..05dbefef8 100644
  }
  
 diff --git a/kitty/state.h b/kitty/state.h
-index 40c5de236..e2a2e667c 100644
+index 7d59d9bf0..dca0b24be 100644
 --- a/kitty/state.h
 +++ b/kitty/state.h
 @@ -8,6 +8,7 @@
@@ -1108,7 +1106,7 @@ index 40c5de236..e2a2e667c 100644
  #include "monotonic.h"
  #include "window_logo.h"
  #include "base64.h"
-@@ -619,6 +620,15 @@ typedef struct OSWindow {
+@@ -628,6 +629,15 @@ typedef struct OSWindow {
      LiveResizeInfo live_resize;
      bool has_pending_resizes, shown_once, ignore_resize_events;
      unsigned int redraw_count;
@@ -1124,7 +1122,7 @@ index 40c5de236..e2a2e667c 100644
      WindowChromeState last_window_chrome;
      struct {
          float alpha;
-@@ -872,7 +882,7 @@ void init_shader_animation_state(OSWindow *os_window);
+@@ -898,7 +908,7 @@ record_os_window_focus_change_for_shaders(OSWindow *osw, bool focused) {
  bool custom_shader_needs_render(const ShaderAnimState *before, const ShaderAnimState *after, ShaderAnimEventMask event_mask, monotonic_t now);
  void map_pointer_position(const OSWindow *os_window, double *x, double *y);
  void set_os_window_mouse_position(OSWindow *window, double x, double y);

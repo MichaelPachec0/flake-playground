@@ -8,14 +8,13 @@
 {
   kitty = {
     pname = "kitty";
-    version = "bb1aca6f279f1a5cfa3edd765a71650fe91b6472";
+    version = "v0.51.1";
     src = fetchFromGitHub {
       owner = "kovidgoyal";
       repo = "kitty";
-      rev = "bb1aca6f279f1a5cfa3edd765a71650fe91b6472";
+      rev = "v0.51.1";
       fetchSubmodules = false;
-      sha256 = "sha256-CSSjL931OLZ9wwz9E3rAfMcm+TpczVJzJh9MPfuKmVU=";
+      sha256 = "sha256-ioQlffhcAJUI78Y+wMfd5q9Uwn19ZeAq8V0qpzo4glA=";
     };
-    release = "0.50.0";
   };
 }

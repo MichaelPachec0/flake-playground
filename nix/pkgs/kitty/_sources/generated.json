@@ -4,9 +4,7 @@
         "date": null,
         "extract": null,
         "name": "kitty",
-        "passthru": {
-            "release": "0.50.0"
-        },
+        "passthru": null,
         "pinned": false,
         "src": {
             "deepClone": false,
@@ -15,11 +13,11 @@
             "name": null,
             "owner": "kovidgoyal",
             "repo": "kitty",
-            "rev": "bb1aca6f279f1a5cfa3edd765a71650fe91b6472",
-            "sha256": "sha256-CSSjL931OLZ9wwz9E3rAfMcm+TpczVJzJh9MPfuKmVU=",
+            "rev": "v0.51.1",
+            "sha256": "sha256-ioQlffhcAJUI78Y+wMfd5q9Uwn19ZeAq8V0qpzo4glA=",
             "sparseCheckout": [],
             "type": "github"
         },
-        "version": "bb1aca6f279f1a5cfa3edd765a71650fe91b6472"
+        "version": "v0.51.1"
     }
 }
