@@ -92,6 +92,13 @@
       pkgs = windscribePkgs;
       devMode = false;
     };
+    # kitty + local patches (nix/pkgs/kitty). The overlay only reads `prev`, so
+    # it is applied by hand to the pkgs already in scope: importing nixpkgs a
+    # second time just for it would cost eval memory. Heavy from-source build,
+    # so like windscribe it stays out of mainPackages and the CI gate;
+    # update-kitty.yml builds it for both architectures.
+    kittyOverlay = import ./nix/pkgs/kitty/overlay.nix;
+    kittyFor = pkgs': (kittyOverlay pkgs' pkgs').kitty;
     # Tooling for the self-hosted binary cache on selene (nix/pkgs/nix-cache).
     # In mainPackages so the gate builds it, which runs its test suite.
     nixCache = pkgs.callPackage ./nix/pkgs/nix-cache {};
@@ -220,7 +227,8 @@
     ciGate = removeAttrs self.checks.x86_64-linux (builtins.attrNames vmChecks ++ ["default"]);
     # Everything packages.aarch64-linux offers that actually builds there; CI
     # builds it on ubuntu-24.04-arm so aarch64 hosts (selene) substitute it.
-    aarch64CiPackages = nixpkgs.lib.filterAttrs (_: d: nixpkgs.lib.meta.availableOn pkgsAarch64.stdenv.hostPlatform d) self.packages.aarch64-linux;
+    # kitty is left out: a heavy build with its own workflow (update-kitty.yml).
+    aarch64CiPackages = nixpkgs.lib.filterAttrs (_: d: nixpkgs.lib.meta.availableOn pkgsAarch64.stdenv.hostPlatform d) (removeAttrs self.packages.aarch64-linux ["kitty"]);
   in {
     # windscribe is exposed for on-demand `nix build .#windscribe` but kept OUT of
     # mainPackages so the heavy C++ build doesn't run in the packages/default CI aggregates.
@@ -229,6 +237,8 @@
       mainPackages
       // {
         inherit windscribe;
+        # kitty with the local patches; heavy, built by update-kitty.yml only.
+        kitty = kittyFor pkgs;
         inherit projectsend;
         # zipline-latest: heavy pnpm build; kept out of mainPackages (and so out
         # of the CI gate). Built by update-zipline.yml and by the two zipline
@@ -256,6 +266,8 @@
     # build.
     packages.aarch64-linux = {
       nix-cache = nixCacheAarch64;
+      # Not in ci.packages (see aarch64CiPackages); update-kitty.yml builds it.
+      kitty = kittyFor pkgsAarch64;
       inherit
         (playgroundPkgsAarch64)
         affine-server
@@ -282,11 +294,13 @@
       #             daily bump workflows gate their commits on.
       #   ci.vm   - the VM tests, built by a separate CI job with its own timeout.
       #   cacheRoots.<set> - output paths the cache push of that job uploads.
+      #   ci.kitty - the patched kitty alone, for update-kitty.yml.
       # nix-fast-build over all of checks.x86_64-linux used to build the VM tests
       # inside the gate, which pushed CI past its 30-minute timeout.
       ci = {
         gate = ciGate;
         vm = vmChecks;
+        kitty.kitty = kittyFor pkgs;
         # Per CI set, the outputs nix-cache-bundle pushes (set name = cache
         # namespace). Bump sets add what their workflow builds beyond the gate.
         cacheRoots = let
@@ -307,6 +321,7 @@
 
     legacyPackages.aarch64-linux.ci = {
       packages = aarch64CiPackages;
+      kitty.kitty = kittyFor pkgsAarch64;
       cacheRoots.gate = outPathsOf (builtins.attrValues aarch64CiPackages);
     };
 
@@ -394,8 +409,12 @@
       zipline-latest = final: prev: {
         zipline = import ./nix/pkgs/zipline {pkgs = final;};
       };
+      # kitty with the local patches (partial damage reporting, launch from a
+      # removed working directory). Replaces pkgs.kitty. Opt-in, not part of
+      # `default`: it rebuilds kitty and needs an unstable nixpkgs.
+      kitty = kittyOverlay;
     in {
-      inherit playground vimPlugins picr zipline-latest;
+      inherit playground vimPlugins picr zipline-latest kitty;
       default = playground;
     };
     nixosModules = let

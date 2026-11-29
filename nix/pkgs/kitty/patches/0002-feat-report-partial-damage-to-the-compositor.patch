@@ -1,0 +1,1185 @@
+From a4c63a9571db63b59e350a4a022151839b6af1af Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Tue, 3 Nov 2026 06:50:40 -0800
+Subject: [PATCH 2/3] feat: report partial damage to the compositor
+
+kitty redraws every frame in full and presented it with plain
+eglSwapBuffers, so Mesa sent full-surface damage and the compositor
+recomposited the whole window for each changed glyph. Now each frame
+reports only what changed, via glfwSwapBuffersWithDamage. Pixels are
+unchanged; only the damage hint is new.
+
+Damage sources: a per-row hash of the cell data uploaded to the GPU
+(exact, scrolling included), a per-row hash of the selection buffer
+(selections, URL hover underlines and extra cursors), the old and new
+cursor cell, and the cursor trail bounding box. Selection rows are
+hashed in a CPU scratch buffer that is then copied to the GPU, so
+synchronized output (mode 2026), which re-uploads the selection buffer
+on every redraw, only damages rows that really changed. An upload with
+unchanged bytes, such as moving the mouse along a URL, requests no frame
+at all. Rows and cursor
+are placed with the pixel scroll offset (the one captured at pause time
+while synchronized output pauses rendering) and clipped to the window's
+cell area; compensatory padding strips, including those beside a window
+title bar, are covered by damaging the whole window or title bar.
+
+The whole kitty window is damaged on image placement, colour, reverse
+video (DECSCNM), alpha, pixel scroll offset or text-blink changes, image
+frame changes (animation or graphics protocol edits), history render,
+the IME overlay, a window logo change, and while a window-number or
+hyperlink-target overlay shows (and on the frame it disappears). A
+visible scrollbar damages its window only when it changes: it appears
+or goes away, is hovered, or its thumb moves. Its state is hashed, so a
+scrolled-back window stays quiet while another window is active.
+
+The whole OS window is damaged on resize, tab, layout, border, focus or
+active-window changes, config reload, background opacity change, layers
+toggle, custom shaders (and the frame after they stop), thumbnails,
+visual bell, drag overlay and progress bar. More than 32 merged rects
+means full damage. Damage state advances only when a swap happened; a
+failed or skipped swap, or a hidden window being shown again, forces
+full damage on the next frame. KITTY_DAMAGE=no disables partial damage
+for debugging.
+
+With cursor_trail on, kitty now always renders through the layered path
+instead of switching to it for each trail animation. The two paths round
+text edges differently (at most 2 of 255 levels, on about 0.2% of
+pixels), so each switch needed full damage, giving two full frames per
+trail. This is the one change to what kitty draws, and it only applies
+with cursor_trail on. Cost: +1 point of kitty GPU time for a sustained
+100 updates/s; Hyprland GPU time drops 2.7 points with the cursor
+jumping twice a second.
+
+Visual checks (Hyprland 0.57, debug:damage_blink, owner by eye), all
+pass: mouse selection drag, two OS windows on different monitors, URL
+hover, hyperlink target overlay, a scrolled-back split next to an active
+one, cursor_trail 40. Automated with an exact pixel comparison against a
+forced full frame, 0 stale pixels: one-line spinner, synchronized output
+spinner, nvim, less, top, split create/close, tab switch, resize, kitten
+icat, animated GIF next to a spinner, background_opacity 0.8, scrollbar,
+window-number overlay, reverse video (DECSCNM), output into a
+scrolled-back window. KITTY_DAMAGE=no gives full damage on every frame.
+
+Measured on a 2560x1440 monitor (Renoir, Mesa radeonsi, blur on), 100
+updates/s one-line spinner in a 1268x672 window: Hyprland GPU time 16.9
+with partial damage against 33.5 with full damage, about half. With a
+scrolled-back split next to the spinner, damage is one row per frame
+(1.4% of the window, was 52%).
+---
+ kitty/child-monitor.c     | 250 +++++++++++++++++++++++++++++++++++++-
+ kitty/damage.c            | 212 ++++++++++++++++++++++++++++++++
+ kitty/damage.h            |  47 +++++++
+ kitty/data-types.c        |   2 +
+ kitty/fast_data_types.pyi |   3 +
+ kitty/glfw.c              |  26 ++--
+ kitty/graphics.c          |   7 ++
+ kitty/graphics.h          |   3 +
+ kitty/screen.c            |  14 +++
+ kitty/screen.h            |  21 ++++
+ kitty/shaders.c           |  86 ++++++++++++-
+ kitty/state.c             |  11 +-
+ kitty/state.h             |  12 +-
+ kitty_tests/damage.py     |  41 +++++++
+ 14 files changed, 721 insertions(+), 14 deletions(-)
+ create mode 100644 kitty/damage.c
+ create mode 100644 kitty/damage.h
+ create mode 100644 kitty_tests/damage.py
+
+diff --git a/kitty/child-monitor.c b/kitty/child-monitor.c
+index 858c57b5b..15974dbe1 100644
+--- a/kitty/child-monitor.c
++++ b/kitty/child-monitor.c
+@@ -11,6 +11,8 @@
+ #include "threading.h"
+ #include "screen.h"
+ #include "monotonic.h"
++#include "damage.h"
++#include "lineops.h"
+ #include <termios.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+@@ -931,7 +933,10 @@ prepare_to_render_os_window(
+     *all_windows_have_same_bg = true;
+     *num_visible_windows = 0;
+     color_type first_window_bg = 0;
+-    os_window->needs_layers = os_window->needs_layers || (OPT(cursor_trail) && tab->cursor_trail.needs_render);
++    // Always, not only while the trail animates: the layered and direct paths
++    // round text edges differently, so toggling between them on every trail
++    // would need full damage at both ends of each animation.
++    os_window->needs_layers = os_window->needs_layers || OPT(cursor_trail);
+     for (unsigned int i = 0; i < tab->num_windows; i++) {
+         Window *w = tab->windows + i;
+ #define WD w->render_data
+@@ -1096,6 +1101,178 @@ thumbnail_callback(OSWindow *os_window) {
+ #undef tc
+ }
+ 
++// Damage collection {{{
++// Builds the list of framebuffer rects (top-left origin) that may differ from
++// the previously presented frame. Anything uncertain damages the whole kitty
++// window or the whole OS window; never under-report.
++
++static void
++damage_add_clipped(DamageList *dl, int x, int y, int w, int h, int cx0, int cy0, int cx1, int cy1) {
++    int x1 = x + w, y1 = y + h;
++    if (x < cx0) x = cx0;
++    if (y < cy0) y = cy0;
++    if (x1 > cx1) x1 = cx1;
++    if (y1 > cy1) y1 = cy1;
++    if (x1 > x && y1 > y) damage_list_add(dl, x, y, x1 - x, y1 - y);
++}
++
++static bool
++damage_cursor_info_changed(const CursorRenderInfo *a, const CursorRenderInfo *b) {
++    // text_blink_opacity is left out: it only affects pixels when SGR blink
++    // is used, and then it is part of the uniform sig.
++    return a->is_focused != b->is_focused || a->render_even_when_unfocused != b->render_even_when_unfocused ||
++           a->is_visible != b->is_visible || a->shape != b->shape || a->x != b->x || a->y != b->y ||
++           a->multicursor_count != b->multicursor_count || a->cursor_opacity != b->cursor_opacity;
++}
++
++static void
++damage_cursor_rect(Screen *s, const WindowRenderData *rd, int out[4]) {
++    // Mirrors the cursor placement in cell_update_uniform_block() (shaders.c):
++    // the render row of the cursor is y + P, drawn at y*ch + pixel scroll
++    // offset. A multicell cell under the cursor grows the cursor to its full
++    // width and scale. Widened by one cell on each side for beam and hollow
++    // cursors that draw on the cell edge.
++    const CursorRenderInfo *c = &s->cursor_render_info;
++    const int cw = (int)s->cell_size.width, ch = (int)s->cell_size.height;
++    // While paused the offset captured at pause time is drawn.
++    const int off = pixel_scroll_enabled(s) ? (int)rendered_pixel_scroll_offset_y(s) : 0;
++    unsigned ew = 1, eh = 1;
++    if (c->x < s->columns && c->y < s->lines) {
++        LineBuf *lb = s->paused_rendering.expires_at ? s->paused_rendering.linebuf : s->linebuf;
++        linebuf_init_line(lb, c->y);
++        const CPUCell *cell = lb->line->cpu_cells + c->x;
++        if (cell->is_multicell && cell->x == 0 && cell->y == 0) {
++            ew = MAX(1u, (unsigned)mcd_x_limit(cell));
++            eh = MAX(1u, (unsigned)cell->scale);
++        }
++    }
++    out[0] = (int)rd->geometry.left + ((int)c->x - 1) * cw;
++    out[1] = (int)rd->geometry.top + (int)c->y * ch + off;
++    out[2] = ((int)ew + 2) * cw;
++    out[3] = (int)eh * ch;
++}
++
++static void
++damage_add_screen(DamageList *dl, WindowRenderData *rd, const Window *w, const Window *title_bar_of) {
++    // w is the kitty window owning rd when rd is its main render data (UI
++    // overlays and compensatory padding strips), else NULL. title_bar_of is
++    // the kitty window whose title bar rd is, else NULL: its left and right
++    // compensatory padding strips are drawn alongside the title bar.
++    Screen *s = rd->screen;
++    const WindowGeometry *g = &rd->geometry;
++    const int left = (int)g->left, top = (int)g->top, right = (int)g->right, bottom = (int)g->bottom;
++    unsigned sl = 0, st = 0, sr = 0, sb = 0;
++    if (OPT(padding_fill_strategy) == PADDING_FILL_NEIGHBORING_CELL) {
++        if (w) {
++            sl = w->size_mismatch_padding.left; st = w->size_mismatch_padding.top;
++            sr = w->size_mismatch_padding.right; sb = w->size_mismatch_padding.bottom;
++        } else if (title_bar_of) {
++            sl = title_bar_of->size_mismatch_padding.left; sr = title_bar_of->size_mismatch_padding.right;
++        }
++    }
++    // The whole kitty window: the cell area plus its padding, margin and border
++    // spaces, where the scrollbar, progress bar and padding strips are drawn.
++    // The strips are the innermost slice of the spaces of a window; a title
++    // bar has no spaces, so its strips are added explicitly.
++    const int ox0 = MIN(left - (int)g->spaces.left, left - (int)sl), oy0 = MIN(top - (int)g->spaces.top, top - (int)st);
++    const int ox1 = MAX(right + (int)g->spaces.right, right + (int)sr), oy1 = MAX(bottom + (int)g->spaces.bottom, bottom + (int)sb);
++#define WHOLE_WINDOW { damage_list_add(dl, ox0, oy0, ox1 - ox0, oy1 - oy0); return; }
++    int cursor_rect[4];
++    damage_cursor_rect(s, rd, cursor_rect);
++    const int cw = (int)s->cell_size.width, ch = (int)s->cell_size.height;
++    if (cw <= 0 || ch <= 0) WHOLE_WINDOW;
++    if (s->damage_full || s->damage_overlay_now || s->damage_overlay_presented || s->damage_uniform_sig != s->damage_uniform_sig_presented)
++        WHOLE_WINDOW;
++    const CursorRenderInfo *now = &s->cursor_render_info, *was = &s->damage_cursor_presented;
++    const bool was_valid = s->damage_cursor_presented_valid;
++    if (now->multicursor_count || (was_valid && was->multicursor_count)) WHOLE_WINDOW;
++    const bool cursor_changed = !was_valid || s->damage_cursor_dirty || damage_cursor_info_changed(now, was) ||
++                                memcmp(cursor_rect, s->damage_cursor_rect_presented, sizeof(cursor_rect)) != 0;
++    const bool padding_strips = (sl | st | sr | sb) != 0;
++    // Render row r is drawn at top + (r + row_offset) * ch where row_offset is
++    // -1 + off/ch with pixel scroll and 0 without (row_offset_for_screen() in
++    // shaders.c). Rows straddle the cell grid then, so clip to the cell area.
++    // Both P and off come from the pause snapshot while rendering is paused,
++    // as in the shader and the paused cell upload.
++    const int P = pixel_scroll_enabled(s) ? 1 : 0;
++    const int off = P ? (int)rendered_pixel_scroll_offset_y(s) : 0;
++    bool any_row = false;
++    for (unsigned r = 0; r < s->damage_rows.count && !dl->full; r++) {
++        // A render row changed if its cell data or its selection bytes did.
++        if (!damage_rows_is_dirty(&s->damage_rows, r) && !damage_rows_is_dirty(&s->damage_sel_rows, r)) continue;
++        any_row = true;
++        if (padding_strips) break;
++        damage_add_clipped(dl, left, top + ((int)r - P) * ch + off, right - left, ch, left, top, right, bottom);
++    }
++    // The strips mirror the edge rows and columns; damage them all whenever
++    // anything in the window changes (non-default option, keep it simple).
++    if (padding_strips && (any_row || cursor_changed)) WHOLE_WINDOW;
++    if (cursor_changed) {
++        const int *a = cursor_rect;
++        damage_add_clipped(dl, a[0], a[1], a[2], a[3], left, top, right, bottom);
++        if (was_valid) {
++            // Stored as presented, so it already uses the presented pixel
++            // scroll offset. An offset change also changes the uniform sig.
++            const int *b = s->damage_cursor_rect_presented;
++            damage_add_clipped(dl, b[0], b[1], b[2], b[3], left, top, right, bottom);
++        }
++    }
++#undef WHOLE_WINDOW
++}
++
++static void
++damage_commit_screen(WindowRenderData *rd) {
++    // Called for every screen that was drawn into a presented frame, also when
++    // the frame was fully damaged, so the presented state is never stale.
++    Screen *s = rd->screen;
++    damage_rows_commit(&s->damage_rows);
++    damage_rows_commit(&s->damage_sel_rows);
++    s->damage_full = false;
++    s->damage_cursor_dirty = false;
++    s->damage_uniform_sig_presented = s->damage_uniform_sig;
++    s->damage_cursor_presented = s->cursor_render_info;
++    damage_cursor_rect(s, rd, s->damage_cursor_rect_presented);
++    s->damage_cursor_presented_valid = true;
++    s->damage_overlay_presented = s->damage_overlay_now;
++    s->damage_overlay_now = false;
++}
++
++static void
++trail_box_px(const CursorTrail *ct, const OSWindow *w, float out[4]) {
++    // corner_x/y are NDC (-1..1, y up); convert to framebuffer px, top-left origin
++    float l = 1e9f, t = 1e9f, r = -1e9f, b = -1e9f;
++    for (int i = 0; i < 4; i++) {
++        const float px = (ct->corner_x[i] + 1.f) * 0.5f * (float)w->viewport_width;
++        const float py = (1.f - ct->corner_y[i]) * 0.5f * (float)w->viewport_height;
++        if (px < l) l = px;
++        if (px > r) r = px;
++        if (py < t) t = py;
++        if (py > b) b = py;
++    }
++    out[0] = l - 2; out[1] = t - 2; out[2] = r + 2; out[3] = b + 2; // 2px for antialiasing
++}
++
++static uint64_t
++damage_border_sig(
++    OSWindow *os_window, color_type active_window_bg, unsigned int num_visible_windows, bool all_windows_have_same_bg) {
++    // Inputs of draw_borders()/draw_rounded_borders() that are uniforms rather
++    // than rect data (rect data changes set border_rects.is_dirty).
++    struct {
++        uint32_t active_window_bg, num_visible_windows, same_bg, edge_left, edge_right, has_bgimage;
++        float alpha;
++    } v = {
++        .active_window_bg = active_window_bg,
++        .num_visible_windows = num_visible_windows,
++        .same_bg = all_windows_have_same_bg,
++        .edge_left = os_window->tab_bar_edge_color.left,
++        .edge_right = os_window->tab_bar_edge_color.right,
++        .has_bgimage = background_image_for_os_window(os_window) != NULL,
++        .alpha = effective_os_window_alpha(os_window),
++    };
++    return damage_hash(&v, sizeof(v));
++}
++// }}}
++
+ static void
+ render_prepared_os_window(
+     OSWindow *os_window,
+@@ -1105,6 +1282,7 @@ render_prepared_os_window(
+     bool all_windows_have_same_bg,
+     monotonic_t now) {
+     Tab *tab = os_window->tabs + os_window->active_tab;
++    const bool borders_were_dirty = tab->border_rects.is_dirty; // cleared during the draw
+     setup_os_window_for_rendering(os_window, tab, NULL, true, now);
+     BorderRects *br = &tab->border_rects;
+     draw_borders(br->vao_idx, br->num_border_rects, br->rect_buf, br->is_dirty, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
+@@ -1130,11 +1308,78 @@ render_prepared_os_window(
+     }
+     draw_rounded_borders(br, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
+     setup_os_window_for_rendering(os_window, tab, active_window, false, now);
++    // Collect damage before the thumbnail block, which resets the thumbnail
++    // request that forces full damage below.
++    DamageList *dl = &os_window->damage.list;
++    damage_list_reset(dl, os_window->viewport_width, os_window->viewport_height);
++    const DamageMode dmode = damage_mode();
++    const uint64_t border_sig = damage_border_sig(os_window, active_window_bg, num_visible_windows, all_windows_have_same_bg);
++    bool full_overlay = false;
++    for (unsigned int i = 0; i < tab->num_windows; i++) {
++        Window *w = tab->windows + i;
++        if (!w->visible || !WD.screen) continue;
++        if (WD.screen->start_visual_bell_at || WD.screen->start_drag_overlay_at ||
++            (OPT(progress_bar) != PROGRESS_BAR_HIDDEN && WD.screen->progress_state != PROGRESS_STATE_UNSET))
++            full_overlay = true;
++    }
++    if (dmode == DAMAGE_MODE_NO) damage_list_full(dl, "disabled");
++    else if (os_window->redraw_count) damage_list_full(dl, "redraw after resize");
++    else if (os_window->live_resize.in_progress) damage_list_full(dl, "resize");
++    else if (os_window->damage.generation != damage_generation) damage_list_full(dl, "config or first frame");
++    else if (os_window->last_active_tab != os_window->active_tab || os_window->last_num_tabs != os_window->num_tabs) damage_list_full(dl, "tab change");
++    else if (os_window->last_active_window_id != active_window_id) damage_list_full(dl, "active window change");
++    else if (os_window->focused_at_last_render != os_window->is_focused) damage_list_full(dl, "focus change");
++    else if (borders_were_dirty) damage_list_full(dl, "borders or layout");
++    else if (os_window->damage.border_sig != border_sig) damage_list_full(dl, "border colors");
++    else if (os_window->damage.needs_layers != os_window->needs_layers) damage_list_full(dl, "layers toggled");
++    // Also the frame after they stop: it no longer shows their effect
++    else if (os_window->shader_anim.has_active_shaders || os_window->damage.custom_shaders) damage_list_full(dl, "custom shaders");
++    else if (global_state.thumbnail_callback.os_window == os_window->id) damage_list_full(dl, "thumbnail");
++    else if (full_overlay || os_window->damage.full_overlay) damage_list_full(dl, "bell, drag or progress overlay");
++    if (!dl->full) {
++        if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) damage_add_screen(dl, &TD, NULL, NULL);
++        for (unsigned int i = 0; i < tab->num_windows && !dl->full; i++) {
++            Window *w = tab->windows + i;
++            if (!w->visible || !WD.screen) continue;
++            damage_add_screen(dl, &WD, w, NULL);
++            WindowRenderData *trd = &w->window_title_render_data;
++            if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top) damage_add_screen(dl, trd, NULL, w);
++        }
++    }
++    float trail_box[4] = {0};
++    if (OPT(cursor_trail) && tab->cursor_trail.needs_render) trail_box_px(&tab->cursor_trail, os_window, trail_box);
++    if (!dl->full) {
++        const float *was = os_window->damage.trail_box;
++        if (trail_box[2] > trail_box[0])
++            damage_list_add(dl, (int)trail_box[0], (int)trail_box[1], (int)(trail_box[2] - trail_box[0]) + 1, (int)(trail_box[3] - trail_box[1]) + 1);
++        if (was[2] > was[0]) damage_list_add(dl, (int)was[0], (int)was[1], (int)(was[2] - was[0]) + 1, (int)(was[3] - was[1]) + 1);
++    }
++    if (!dl->full && !dl->count) damage_list_full(dl, "no change detected");
++    if (dmode == DAMAGE_MODE_LOG) damage_log_frame(dl, now);
+     if (global_state.thumbnail_callback.os_window == os_window->id) {
+         thumbnail_callback(os_window);
+         global_state.thumbnail_callback.os_window = 0;
+     }
+-    swap_window_buffers(os_window);
++    if (swap_window_buffers(os_window, dl)) {
++        // Presented: advance the damage state of everything that was drawn.
++        os_window->damage.generation = damage_generation;
++        os_window->damage.border_sig = border_sig;
++        os_window->damage.needs_layers = os_window->needs_layers;
++        os_window->damage.full_overlay = full_overlay;
++        os_window->damage.custom_shaders = os_window->shader_anim.has_active_shaders;
++        memcpy(os_window->damage.trail_box, trail_box, sizeof(trail_box));
++        if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) damage_commit_screen(&TD);
++        for (unsigned int i = 0; i < tab->num_windows; i++) {
++            Window *w = tab->windows + i;
++            if (!w->visible || !WD.screen) continue;
++            damage_commit_screen(&WD);
++            WindowRenderData *trd = &w->window_title_render_data;
++            if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top) damage_commit_screen(trd);
++        }
++    } else {
++        // Not presented: what is on screen is unknown, the next frame reports full damage.
++        os_window->damage.generation = 0;
++    }
+     os_window->last_active_tab = os_window->active_tab;
+     os_window->last_num_tabs = os_window->num_tabs;
+     os_window->last_active_window_id = active_window_id;
+@@ -1162,6 +1407,7 @@ bool
+ render_os_window(OSWindow *w, monotonic_t now, bool scan_for_animated_images) {
+     if (!w->num_tabs) return false;
+     if (!should_os_window_be_rendered(w) && global_state.thumbnail_callback.os_window != w->id) {
++        w->damage.generation = 0;
+         update_os_window_title(w);
+         if (w->is_focused) change_menubar_title(w->window_title);
+         return false;
+diff --git a/kitty/damage.c b/kitty/damage.c
+new file mode 100644
+index 000000000..841e9f71a
+--- /dev/null
++++ b/kitty/damage.c
+@@ -0,0 +1,212 @@
++/*
++ * damage.c: see damage.h.
++ */
++#include "damage.h"
++#include "state.h"
++
++uint64_t damage_generation = 1;
++
++void damage_invalidate_all(void) { damage_generation++; }
++
++#define BLANK_ROW_HASH 0x9e3779b97f4a7c15ULL
++
++uint64_t
++damage_hash(const void *data, size_t len) {
++    // FNV-1a over 64-bit words with an extra xorshift; a change detector, not a
++    // cryptographic hash. Collisions would only under-report one row for one frame.
++    const uint8_t *p = data;
++    uint64_t h = 0xcbf29ce484222325ULL ^ (uint64_t)len;
++    size_t i = 0;
++    for (; i + 8 <= len; i += 8) {
++        uint64_t w; memcpy(&w, p + i, 8);
++        h ^= w; h *= 0x100000001b3ULL; h ^= h >> 29;
++    }
++    for (; i < len; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
++    return h == BLANK_ROW_HASH ? h + 1 : h;
++}
++
++void
++damage_rows_resize(DamageRows *dr, unsigned count) {
++    if (count != dr->count) {
++        uint64_t *a = realloc(dr->pending, sizeof(uint64_t) * (count ? count : 1));
++        uint64_t *b = realloc(dr->presented, sizeof(uint64_t) * (count ? count : 1));
++        if (!a || !b) fatal("Out of memory allocating damage rows");
++        dr->pending = a; dr->presented = b;
++        memset(dr->pending, 0, sizeof(uint64_t) * count);
++        memset(dr->presented, 0, sizeof(uint64_t) * count);
++        dr->count = count;
++    }
++    dr->all_dirty = true;
++}
++
++void
++damage_rows_set(DamageRows *dr, unsigned row, const void *data, size_t len) {
++    if (row < dr->count) dr->pending[row] = damage_hash(data, len);
++}
++
++void
++damage_rows_set_blank(DamageRows *dr, unsigned row) {
++    if (row < dr->count) dr->pending[row] = BLANK_ROW_HASH;
++}
++
++bool
++damage_rows_is_dirty(const DamageRows *dr, unsigned row) {
++    if (row >= dr->count) return true;
++    return dr->all_dirty || dr->pending[row] != dr->presented[row];
++}
++
++void
++damage_rows_commit(DamageRows *dr) {
++    if (dr->count) memcpy(dr->presented, dr->pending, sizeof(uint64_t) * dr->count);
++    dr->all_dirty = false;
++}
++
++void
++damage_rows_free(DamageRows *dr) {
++    free(dr->pending); free(dr->presented);
++    *dr = (DamageRows){0};
++}
++
++void
++damage_list_reset(DamageList *dl, int fb_w, int fb_h) {
++    dl->count = 0; dl->fb_w = fb_w; dl->fb_h = fb_h; dl->full = false; dl->full_reason = NULL;
++}
++
++void
++damage_list_full(DamageList *dl, const char *reason) {
++    if (!dl->full) dl->full_reason = reason;
++    dl->full = true;
++    dl->count = 0;
++}
++
++void
++damage_list_add(DamageList *dl, int x, int y, int w, int h) {
++    if (dl->full) return;
++    int x2 = x + w, y2 = y + h;
++    if (x < 0) x = 0;
++    if (y < 0) y = 0;
++    if (x2 > dl->fb_w) x2 = dl->fb_w;
++    if (y2 > dl->fb_h) y2 = dl->fb_h;
++    if (x2 <= x || y2 <= y) return;
++    // Merge with the previous rect when it spans the same columns and touches
++    // or overlaps vertically: consecutive dirty rows become one band.
++    if (dl->count) {
++        DamageRect *r = dl->rects + dl->count - 1;
++        if (r->x == x && r->w == x2 - x && y <= r->y + r->h && y2 >= r->y) {
++            int top = r->y < y ? r->y : y;
++            int bottom = (r->y + r->h) > y2 ? (r->y + r->h) : y2;
++            r->y = top; r->h = bottom - top;
++            return;
++        }
++    }
++    if (dl->count >= DAMAGE_MAX_RECTS) { damage_list_full(dl, "too many rects"); return; }
++    dl->rects[dl->count++] = (DamageRect){x, y, x2 - x, y2 - y};
++}
++
++uint64_t
++damage_list_area(const DamageList *dl) {
++    if (dl->full) return (uint64_t)dl->fb_w * (uint64_t)dl->fb_h;
++    uint64_t a = 0;
++    for (unsigned i = 0; i < dl->count; i++) a += (uint64_t)dl->rects[i].w * (uint64_t)dl->rects[i].h;
++    return a;
++}
++
++DamageMode
++damage_mode(void) {
++    static int env_mode = -2;
++    if (env_mode == -2) {
++        const char *e = getenv("KITTY_DAMAGE");
++        env_mode = -1;
++        if (e) {
++            if (strcmp(e, "no") == 0) env_mode = DAMAGE_MODE_NO;
++            else if (strcmp(e, "log") == 0) env_mode = DAMAGE_MODE_LOG;
++            else if (strcmp(e, "yes") == 0) env_mode = DAMAGE_MODE_YES;
++        }
++    }
++    if (env_mode >= 0) return (DamageMode)env_mode;
++    return DAMAGE_MODE_YES; // Task 6 replaces this line with OPT(damage_tracking)
++}
++
++void
++damage_log_frame(const DamageList *dl, monotonic_t now) {
++    static struct { monotonic_t since; unsigned frames, full_frames, rects; uint64_t area, total; const char *last_reason; } s = {0};
++    if (!s.since) s.since = now;
++    s.frames++;
++    if (dl->full) { s.full_frames++; s.last_reason = dl->full_reason; }
++    s.rects += dl->count;
++    s.area += damage_list_area(dl);
++    s.total += (uint64_t)dl->fb_w * (uint64_t)dl->fb_h;
++    if (now - s.since >= s_to_monotonic_t(1ll)) {
++        fprintf(stderr, "[damage] frames=%u full=%u (last reason: %s) rects=%u area=%.1f%%\n",
++                s.frames, s.full_frames, s.last_reason ? s.last_reason : "-", s.rects,
++                s.total ? 100.0 * (double)s.area / (double)s.total : 0.0);
++        memset(&s, 0, sizeof(s));
++        s.since = now;
++    }
++}
++
++// ---- test hooks --------------------------------------------------------
++
++static PyObject *
++test_damage_list(PyObject *self UNUSED, PyObject *args) {
++    int fb_w, fb_h; PyObject *rects;
++    if (!PyArg_ParseTuple(args, "iiO!", &fb_w, &fb_h, &PyList_Type, &rects)) return NULL;
++    DamageList dl; damage_list_reset(&dl, fb_w, fb_h);
++    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(rects); i++) {
++        int x, y, w, h;
++        if (!PyArg_ParseTuple(PyList_GET_ITEM(rects, i), "iiii", &x, &y, &w, &h)) return NULL;
++        damage_list_add(&dl, x, y, w, h);
++    }
++    PyObject *out = PyList_New(0);
++    if (!out) return NULL;
++    for (unsigned i = 0; i < dl.count; i++) {
++        PyObject *t = Py_BuildValue("(iiii)", dl.rects[i].x, dl.rects[i].y, dl.rects[i].w, dl.rects[i].h);
++        if (!t || PyList_Append(out, t) != 0) { Py_XDECREF(t); Py_DECREF(out); return NULL; }
++        Py_DECREF(t);
++    }
++    return Py_BuildValue("(OsN)", dl.full ? Py_True : Py_False, dl.full_reason ? dl.full_reason : "", out);
++}
++
++static bool
++set_rows(DamageRows *dr, PyObject *rows) {
++    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(rows); i++) {
++        PyObject *r = PyList_GET_ITEM(rows, i);
++        if (r == Py_None) damage_rows_set_blank(dr, (unsigned)i);
++        else if (PyBytes_Check(r)) damage_rows_set(dr, (unsigned)i, PyBytes_AS_STRING(r), (size_t)PyBytes_GET_SIZE(r));
++        else { PyErr_SetString(PyExc_TypeError, "rows must be bytes or None"); return false; }
++    }
++    return true;
++}
++
++static PyObject *
++test_damage_rows(PyObject *self UNUSED, PyObject *args) {
++    PyObject *before, *after;
++    if (!PyArg_ParseTuple(args, "O!O!", &PyList_Type, &before, &PyList_Type, &after)) return NULL;
++    DamageRows dr = {0};
++    damage_rows_resize(&dr, (unsigned)PyList_GET_SIZE(before));
++    if (!set_rows(&dr, before)) { damage_rows_free(&dr); return NULL; }
++    damage_rows_commit(&dr);
++    if (PyList_GET_SIZE(after) != PyList_GET_SIZE(before)) damage_rows_resize(&dr, (unsigned)PyList_GET_SIZE(after));
++    if (!set_rows(&dr, after)) { damage_rows_free(&dr); return NULL; }
++    PyObject *out = PyList_New(0);
++    for (unsigned i = 0; out && i < dr.count; i++) {
++        if (damage_rows_is_dirty(&dr, i)) {
++            PyObject *n = PyLong_FromUnsignedLong(i);
++            if (!n || PyList_Append(out, n) != 0) { Py_XDECREF(n); Py_CLEAR(out); break; }
++            Py_DECREF(n);
++        }
++    }
++    damage_rows_free(&dr);
++    return out;
++}
++
++static PyMethodDef module_methods[] = {
++    METHODB(test_damage_list, METH_VARARGS),
++    METHODB(test_damage_rows, METH_VARARGS),
++    {NULL, NULL, 0, NULL}
++};
++
++bool
++init_damage(PyObject *module) {
++    return PyModule_AddFunctions(module, module_methods) == 0;
++}
+diff --git a/kitty/damage.h b/kitty/damage.h
+new file mode 100644
+index 000000000..fdf65669b
+--- /dev/null
++++ b/kitty/damage.h
+@@ -0,0 +1,47 @@
++/*
++ * damage.h: partial damage reporting for the compositor.
++ * Pure logic, no GL: row change detection by hash, a capped list of
++ * framebuffer rects (top-left origin), the damage_tracking mode, and a
++ * global generation counter that forces full damage after config changes.
++ */
++#pragma once
++#include "data-types.h"
++
++#define DAMAGE_MAX_RECTS 32
++
++typedef enum { DAMAGE_MODE_YES, DAMAGE_MODE_NO, DAMAGE_MODE_LOG } DamageMode;
++
++typedef struct {
++    uint64_t *pending, *presented;
++    unsigned count;
++    bool all_dirty;
++} DamageRows;
++
++typedef struct { int x, y, w, h; } DamageRect;
++
++typedef struct {
++    DamageRect rects[DAMAGE_MAX_RECTS];
++    unsigned count;
++    int fb_w, fb_h;
++    bool full;
++    const char *full_reason;
++} DamageList;
++
++uint64_t damage_hash(const void *data, size_t len);
++
++void damage_rows_resize(DamageRows *dr, unsigned count);
++void damage_rows_set(DamageRows *dr, unsigned row, const void *data, size_t len);
++void damage_rows_set_blank(DamageRows *dr, unsigned row);
++bool damage_rows_is_dirty(const DamageRows *dr, unsigned row);
++void damage_rows_commit(DamageRows *dr);
++void damage_rows_free(DamageRows *dr);
++
++void damage_list_reset(DamageList *dl, int fb_w, int fb_h);
++void damage_list_full(DamageList *dl, const char *reason);
++void damage_list_add(DamageList *dl, int x, int y, int w, int h);
++uint64_t damage_list_area(const DamageList *dl);
++
++extern uint64_t damage_generation;
++void damage_invalidate_all(void);
++DamageMode damage_mode(void);
++void damage_log_frame(const DamageList *dl, monotonic_t now);
+diff --git a/kitty/data-types.c b/kitty/data-types.c
+index 7623609b6..59dfb3228 100644
+--- a/kitty/data-types.c
++++ b/kitty/data-types.c
+@@ -897,6 +897,7 @@ extern int init_Line(PyObject *);
+ extern int init_ColorProfile(PyObject *);
+ extern int init_Screen(PyObject *);
+ extern bool init_animations(PyObject *);
++extern bool init_damage(PyObject *);
+ extern bool init_fontconfig_library(PyObject *);
+ extern bool init_crypto_library(PyObject *);
+ extern bool init_desktop(PyObject *);
+@@ -983,6 +984,7 @@ PyInit_fast_data_types(void) {
+     if (!init_systemd_module(m)) return NULL;
+     if (!init_mime_cache(m)) return NULL;
+     if (!init_animations(m)) return NULL;
++    if (!init_damage(m)) return NULL;
+ 
+     CellAttrs a;
+ #define s(name, attr)                                                 \
+diff --git a/kitty/fast_data_types.pyi b/kitty/fast_data_types.pyi
+index 42c792aa2..61feebb0f 100644
+--- a/kitty/fast_data_types.pyi
++++ b/kitty/fast_data_types.pyi
+@@ -1723,3 +1723,6 @@ def request_callback_with_thumbnail(
+ ) -> None: ...
+ def png_from_32bit_rgba_data(data: bytes, width: int, height: int, flip_vertically: bool = False) -> bytes: ...
+ def set_uint_at_address(address: int, value: int) -> None: ...
++
++def test_damage_list(fb_w: int, fb_h: int, rects: list[tuple[int, int, int, int]]) -> tuple[bool, str, list[tuple[int, int, int, int]]]: ...
++def test_damage_rows(before: list[bytes | None], after: list[bytes | None]) -> list[int]: ...
+diff --git a/kitty/glfw.c b/kitty/glfw.c
+index 04068a54e..1767eafc2 100644
+--- a/kitty/glfw.c
++++ b/kitty/glfw.c
+@@ -381,7 +381,7 @@ cocoa_out_of_sequence_render(OSWindow *window) {
+     if (!rendered) {
+         debug_rendering("Cocoa out of sequence render did not happen\n");
+         blank_os_window(window);
+-        swap_window_buffers(window);
++        swap_window_buffers(window, NULL);
+     }
+     window->needs_render = true;
+ }
+@@ -3290,12 +3290,24 @@ is_mouse_hidden(OSWindow *w) {
+ }
+ 
+ 
+-void
+-swap_window_buffers(OSWindow *os_window) {
+-    if (glfwAreSwapsAllowed(os_window->handle)) {
+-        glfwSwapBuffers(os_window->handle);
+-        os_window->keep_rendering_till_swap = 0;
+-    }
++bool
++swap_window_buffers(OSWindow *os_window, const DamageList *damage) {
++    // damage == NULL means the whole surface changed and the frame is not a
++    // normal render, so the next render must also report full damage.
++    if (!glfwAreSwapsAllowed(os_window->handle)) return false;
++    if (damage && !damage->full && damage->count) {
++        int rects[4 * DAMAGE_MAX_RECTS];
++        for (unsigned i = 0; i < damage->count; i++) {
++            rects[4 * i] = damage->rects[i].x;
++            rects[4 * i + 1] = damage->rects[i].y;
++            rects[4 * i + 2] = damage->rects[i].w;
++            rects[4 * i + 3] = damage->rects[i].h;
++        }
++        glfwSwapBuffersWithDamage(os_window->handle, rects, (int)damage->count);
++    } else glfwSwapBuffers(os_window->handle);
++    if (!damage) os_window->damage.generation = 0;
++    os_window->keep_rendering_till_swap = 0;
++    return true;
+ }
+ 
+ void
+diff --git a/kitty/graphics.c b/kitty/graphics.c
+index 808601bdc..e8c517382 100644
+--- a/kitty/graphics.c
++++ b/kitty/graphics.c
+@@ -1962,6 +1962,7 @@ update_current_frame(GraphicsManager *self, Image *img, const CoalescedFrameData
+     img->displayed_frame_id = current_frame(img)->id;
+     if (needs_load) free(data->buf);
+     img->current_frame_shown_at = monotonic();
++    self->damage_dirty = true;
+ }
+ 
+ static bool
+@@ -3196,6 +3197,12 @@ void
+ grman_mark_layers_dirty(GraphicsManager *self) {
+     set_layers_dirty(self);
+ }
++bool
++grman_take_damage_dirty(GraphicsManager *self) {
++    bool ans = self->damage_dirty;
++    self->damage_dirty = false;
++    return ans;
++}
+ void
+ grman_set_window_id(GraphicsManager *self, id_type id) {
+     self->window_id = id;
+diff --git a/kitty/graphics.h b/kitty/graphics.h
+index 0e2475a4c..6c42b672e 100644
+--- a/kitty/graphics.h
++++ b/kitty/graphics.h
+@@ -169,6 +169,8 @@ typedef struct {
+         ImageRenderData *item;
+     } render_data;
+     bool layers_dirty;
++    // Set when the texture of an image changed without the layers changing; consumed by the damage tracker
++    bool damage_dirty;
+     // The number of images below MIN_ZINDEX / 2, then the number of refs between MIN_ZINDEX / 2 and -1 inclusive, then the number of refs above 0 inclusive.
+     size_t num_of_below_refs, num_of_negative_refs, num_of_positive_refs;
+     // The number of visible refs to indexed color images
+@@ -272,6 +274,7 @@ bool image_path_to_bitmap(const char *path, uint8_t **data, unsigned int *width,
+ bool scan_active_animations(GraphicsManager *self, const monotonic_t now, monotonic_t *minimum_gap, bool os_window_context_set);
+ void grman_pause_rendering(GraphicsManager *self, GraphicsManager *dest);
+ void grman_mark_layers_dirty(GraphicsManager *self);
++bool grman_take_damage_dirty(GraphicsManager *self);
+ void grman_set_window_id(GraphicsManager *self, id_type id);
+ bool grman_has_images(GraphicsManager *self);
+ GraphicsRenderData grman_render_data(GraphicsManager *self);
+diff --git a/kitty/screen.c b/kitty/screen.c
+index 58ee8c83e..1e71bb43f 100644
+--- a/kitty/screen.c
++++ b/kitty/screen.c
+@@ -798,6 +798,9 @@ dealloc(Screen *self) {
+     Py_CLEAR(self->alt_linebuf);
+     Py_CLEAR(self->historybuf);
+     Py_CLEAR(self->color_profile);
++    damage_rows_free(&self->damage_rows);
++    damage_rows_free(&self->damage_sel_rows);
++    free(self->damage_sel_scratch);
+     Py_CLEAR(self->marker);
+     PyMem_Free(self->overlay_line.cpu_cells);
+     PyMem_Free(self->overlay_line.gpu_cells);
+@@ -3842,6 +3845,7 @@ screen_pause_rendering(Screen *self, bool pause, int for_in_ms) {
+         self->selections.last_rendered_count = SIZE_MAX;
+         self->url_ranges.last_rendered_count = SIZE_MAX;
+         self->extra_cursors.dirty = true;
++        self->damage_cursor_dirty = true;
+         // free grman data
+         grman_pause_rendering(NULL, self->paused_rendering.grman);
+         // free extra cursors
+@@ -4139,6 +4143,10 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+             // The GPU buffer was invalidated so every row must be written. The
+             // paused linebuf has exactly render_lines_for_screen() rows.
+             const index_type row_offset = self->paused_rendering.pixel_scroll;
++            // Paused linebuf row y is render row y (virtual_y = y - row_offset),
++            // the same index space as the live path and the selection buffer.
++            if (self->damage_rows.count != linebuf->ynum) damage_rows_resize(&self->damage_rows, linebuf->ynum);
++            if (linebuf->ynum != render_lines_for_screen(self)) self->damage_full = true;
+             for (index_type y = 0; y < linebuf->ynum; y++) {
+                 linebuf_init_line(linebuf, y);
+                 if (linebuf->line->attrs.has_dirty_text) {
+@@ -4150,6 +4158,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+                     linebuf_mark_line_clean(linebuf, y);
+                 }
+                 update_line_data(linebuf->line, y, address);
++                damage_rows_set(&self->damage_rows, y, linebuf->line->gpu_cells, linebuf->line->xnum * sizeof(GPUCell));
+             }
+         }
+         return;
+@@ -4163,6 +4172,8 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+     self->scroll_changed = false;
+     const unsigned int render_lines = render_lines_for_screen(self);
+     const int render_row_offset = pixel_scroll_enabled(self);
++    if (self->damage_rows.count != render_lines) damage_rows_resize(&self->damage_rows, render_lines);
++    if (force_history_render) self->damage_full = true; // history rows are re-rendered wholesale
+     Line line = {.text_cache = self->text_cache};
+     for (unsigned int render_row = 0; render_row < render_lines; render_row++) {
+         const int virtual_y = (int)render_row - render_row_offset;
+@@ -4171,6 +4182,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+         Line *linep = render_line_for_virtual_y(self, virtual_y, &line, &lnum, &is_history);
+         if (linep == NULL) {
+             update_line_data_blank(self->columns, render_row, address);
++            damage_rows_set_blank(&self->damage_rows, render_row);
+             continue;
+         }
+         if (is_history) {
+@@ -4192,8 +4204,10 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+             }
+         }
+         update_line_data(linep, render_row, address);
++        damage_rows_set(&self->damage_rows, render_row, linep->gpu_cells, linep->xnum * sizeof(GPUCell));
+     }
+     if (is_overlay_active && self->overlay_line.ynum + self->scrolled_by < self->lines) {
++        self->damage_full = true;
+         if (self->overlay_line.is_dirty) {
+             linebuf_init_line(self->linebuf, self->overlay_line.ynum);
+             render_overlay_line(self, self->linebuf->line, fonts_data);
+diff --git a/kitty/screen.h b/kitty/screen.h
+index 0a3a586de..715adc78e 100644
+--- a/kitty/screen.h
++++ b/kitty/screen.h
+@@ -11,6 +11,7 @@
+ #include "monotonic.h"
+ #include "line-buf.h"
+ #include "history.h"
++#include "damage.h"
+ 
+ typedef enum ScrollTypes { SCROLL_LINE = -999999, SCROLL_PAGE, SCROLL_FULL } ScrollType;
+ 
+@@ -139,6 +140,26 @@ typedef struct {
+         CursorRenderInfo cursor;
+     } last_rendered;
+     bool is_dirty, scroll_changed, reload_all_gpu_data, sgr_blink_was_used;
++    // Partial damage reporting (damage.h). Row hashes of what was uploaded to
++    // the GPU; *_presented values are what the last presented frame showed.
++    DamageRows damage_rows;
++    // Row hashes of the selection buffer (selections, URL underlines, extra
++    // cursors), indexed by render row like damage_rows. The scratch buffer is
++    // where the selection bytes are built before they are copied into the
++    // write-only mapped GL buffer.
++    DamageRows damage_sel_rows;
++    uint8_t *damage_sel_scratch;
++    size_t damage_sel_scratch_capacity;
++    bool damage_full;
++    uint64_t damage_uniform_sig, damage_uniform_sig_presented;
++    CursorRenderInfo damage_cursor_presented;
++    bool damage_cursor_presented_valid;
++    // Set on unpause: the live frame may colour the cursor from a different row than the paused one.
++    bool damage_cursor_dirty;
++    // framebuffer px rect {x, y, w, h} covering the cursor in the last
++    // presented frame (set in child-monitor.c)
++    int damage_cursor_rect_presented[4];
++    bool damage_overlay_now, damage_overlay_presented;
+     Cursor *cursor;
+     Savepoint main_savepoint, alt_savepoint;
+     PyObject *callbacks, *test_child;
+diff --git a/kitty/shaders.c b/kitty/shaders.c
+index 133e326b0..d740c87a7 100644
+--- a/kitty/shaders.c
++++ b/kitty/shaders.c
+@@ -18,6 +18,7 @@
+ #include "window_logo.h"
+ #include "srgb_gamma.h"
+ #include "state.h"
++#include "damage.h"
+ 
+ enum {
+     CELL_PROGRAM,
+@@ -1340,6 +1341,35 @@ cell_update_uniform_block(
+     return default_bg;
+ }
+ 
++static uint8_t*
++damage_selection_data(Screen *screen, unsigned render_lines, size_t sz) {
++    // Builds the selection buffer in a CPU scratch buffer (the mapped GL
++    // buffer is write-only) and hashes each row into damage_sel_rows, so a
++    // selection upload damages only the rows whose selection bytes changed,
++    // including rows that lost their selection. Row r of the selection buffer
++    // is render row r of the cell data: both are offset by
++    // pixel_scroll_enabled() leading rows.
++    if (screen->damage_sel_scratch_capacity < sz || !screen->damage_sel_scratch) {
++        uint8_t *p = realloc(screen->damage_sel_scratch, MAX(sz, (size_t)1));
++        if (!p) fatal("Out of memory allocating selection scratch buffer");
++        screen->damage_sel_scratch = p;
++        screen->damage_sel_scratch_capacity = MAX(sz, (size_t)1);
++    }
++    uint8_t *data = screen->damage_sel_scratch;
++    screen_apply_selection(screen, data, sz);
++    if (screen->damage_sel_rows.count != render_lines) damage_rows_resize(&screen->damage_sel_rows, render_lines);
++    for (unsigned r = 0; r < render_lines; r++) damage_rows_set(&screen->damage_sel_rows, r, data + (size_t)r * screen->columns, screen->columns);
++    return data;
++}
++
++static bool
++selection_rows_changed(const Screen *screen) {
++    for (unsigned r = 0; r < screen->damage_sel_rows.count; r++) {
++        if (damage_rows_is_dirty(&screen->damage_sel_rows, r)) return true;
++    }
++    return false;
++}
++
+ static bool
+ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_data) {
+     size_t sz;
+@@ -1365,6 +1395,7 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
+         changed = true;                                                                                \
+     }
+ 
++    if (screen->reload_all_gpu_data) screen->damage_full = true;
+     if (screen->paused_rendering.expires_at) {
+         if (!screen->paused_rendering.cell_data_updated) update_cell_data;
+     } else if (screen->reload_all_gpu_data || screen->scroll_changed || screen->is_dirty || screen_resized || (disable_ligatures && cursor_pos_changed))
+@@ -1374,11 +1405,13 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
+     {                                                                                       \
+         const unsigned int render_lines = render_lines_for_screen(screen);                  \
+         sz = (size_t)render_lines * screen->columns;                                        \
++        uint8_t *sel_data = damage_selection_data(screen, render_lines, sz);                \
+         address = alloc_and_map_vao_buffer_for_full_rewrite(vao_idx, sz, selection_buffer); \
+-        screen_apply_selection(screen, address, sz);                                        \
++        memcpy(address, sel_data, sz);                                                      \
+         unmap_vao_buffer(vao_idx, selection_buffer);                                        \
+         address = NULL;                                                                     \
+-        changed = true;                                                                     \
++        /* Moving the mouse along a URL re-marks it with identical bytes */                 \
++        if (selection_rows_changed(screen)) changed = true;                                 \
+     }
+ 
+ #define update_graphics_data(grman)             \
+@@ -1398,12 +1431,17 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
+         if (!screen->paused_rendering.cell_data_updated) {
+             update_selection_data;
+             update_graphics_data(screen->paused_rendering.grman);
++            screen->damage_full = true;
+         }
++        // An image frame change uploads a texture without dirtying the layers
++        if (screen->grman && grman_take_damage_dirty(screen->grman)) screen->damage_full = true;
+         screen->paused_rendering.cell_data_updated = true;
+         screen->last_rendered.scrolled_by = screen->paused_rendering.scrolled_by;
+     } else {
+         if (screen->reload_all_gpu_data || screen_resized || screen_is_selection_dirty(screen)) update_selection_data;
+-        if (update_graphics_data(screen->grman)) changed = true;
++        if (update_graphics_data(screen->grman)) { changed = true; screen->damage_full = true; }
++        // An image frame change uploads a texture without dirtying the layers
++        if (screen->grman && grman_take_damage_dirty(screen->grman)) screen->damage_full = true;
+         screen->last_rendered.scrolled_by = screen->scrolled_by;
+     }
+ #undef update_selection_data
+@@ -1796,6 +1834,7 @@ draw_hyperlink_target_tooltip(const UIRenderData *ui, Viewport rect, PyObject *u
+ static void
+ draw_hyperlink_target(const UIRenderData *ui) {
+     if (!has_hyperlink_target(ui->os_window, ui->window, ui->screen)) return;
++    ui->screen->damage_overlay_now = true;
+     Screen *screen = ui->screen;
+     Window *window = ui->window;
+     Viewport rect = window_bar_rect(ui);
+@@ -1830,6 +1869,7 @@ has_window_number(Window *w, Screen *screen) {
+ static void
+ draw_window_number(const UIRenderData *ui) {
+     if (!has_window_number(ui->window, ui->screen)) return;
++    ui->screen->damage_overlay_now = true;
+     unsigned title_bar_height = 0, requested_height = ui->screen_height;
+     if (ui->window->title && PyUnicode_Check(ui->window->title) && (requested_height > (ui->cell_height + 1) * 2)) {
+         title_bar_height = render_a_bar(ui, &ui->window->title_bar_data, ui->window->title, window_bar_rect(ui));
+@@ -2571,6 +2611,46 @@ draw_cells(
+                                                                                                                                     : inactive_text_alpha);
+     float bg_alpha = effective_os_window_alpha(os_window);
+ 
++    {
++        // Everything the uniform block derives colours, alpha and row
++        // positions from, except the cursor (damaged as a cell rect in
++        // child-monitor.c). A change repaints the whole kitty window.
++        const ColorProfile *cp = screen->paused_rendering.expires_at ? &screen->paused_rendering.color_profile : screen->color_profile;
++        uint64_t sig = damage_hash(cp->color_table, sizeof(cp->color_table));
++        sig = sig * 31u ^ damage_hash(&cp->configured, sizeof(cp->configured));
++        sig = sig * 31u ^ damage_hash(&cp->overridden, sizeof(cp->overridden));
++        sig = sig * 31u ^ damage_hash(cp->mark_foregrounds, sizeof(cp->mark_foregrounds));
++        sig = sig * 31u ^ damage_hash(cp->mark_backgrounds, sizeof(cp->mark_backgrounds));
++        for (unsigned i = 0; i < arraysz(cp->configured_transparent_colors); i++) {
++            // field by field: the structs have padding bytes
++            const TransparentDynamicColor *t[2] = {&cp->configured_transparent_colors[i], &cp->overriden_transparent_colors[i]};
++            for (unsigned k = 0; k < 2; k++) {
++                uint32_t v[3] = {t[k]->color, 0, t[k]->is_set};
++                memcpy(&v[1], &t[k]->opacity, sizeof(float));
++                sig = sig * 31u ^ damage_hash(v, sizeof(v));
++            }
++        }
++        // alphas, DECSCNM inversion and the pixel scroll row offset (row r is
++        // drawn at a fixed position for a constant offset, so row hashes stay
++        // valid; an offset change moves every row)
++        float vals[3] = {current_inactive_text_alpha, bg_alpha, row_offset_for_screen(screen)};
++        uint32_t flags = screen_invert_colors(screen) ? 1u : 0u;
++        sig = sig * 31u ^ damage_hash(vals, sizeof(vals));
++        sig = sig * 31u ^ damage_hash(&flags, sizeof(flags));
++        sig ^= damage_hash(&screen->cursor_render_info.text_blink_opacity, sizeof(float)) * (screen->sgr_blink_was_used ? 131u : 0u);
++        if (window && has_scrollbar(window, screen)) {
++            // Everything draw_scrollbar() derives its pixels from that is not
++            // covered by a config or layout change. Hashed instead of flagged
++            // as an overlay so a visible, unchanged scrollbar does not damage
++            // its whole window on frames caused by other windows. Showing or
++            // hiding it changes the sig too, as the term appears or goes away.
++            const uint32_t bar[] = {
++                window->scrollbar.is_hovering, screen->lines, screen->historybuf->count, screen->scrolled_by, screen->pixel_scroll_offset_y,
++                scrollbar_color(screen, OPT(scrollbar_handle_color)), scrollbar_color(screen, OPT(scrollbar_track_color))};
++            sig = sig * 31u ^ damage_hash(bar, sizeof(bar));
++        }
++        screen->damage_uniform_sig = sig;
++    }
+     color_type default_bg = cell_update_uniform_block(
+         srd->vao_idx, screen, uniform_buffer, color_table_buffer, &screen->cursor_render_info, os_window, current_inactive_text_alpha, bg_alpha);
+     set_cell_uniforms(screen->reload_all_gpu_data);
+diff --git a/kitty/state.c b/kitty/state.c
+index 2a070f87a..05dbefef8 100644
+--- a/kitty/state.c
++++ b/kitty/state.c
+@@ -366,7 +366,11 @@ set_window_logo(Window *w, const char *path, const ImageAnchorPosition pos, floa
+         ok = true;
+     }
+     w->window_logo.using_default = is_default;
+-    if (ok && w->render_data.screen) w->render_data.screen->is_dirty = true;
++    if (ok && w->render_data.screen) {
++        w->render_data.screen->is_dirty = true;
++        // the logo is not part of the cell data, so row hashes do not see it
++        w->render_data.screen->damage_full = true;
++    }
+     return ok;
+ }
+ 
+@@ -1157,6 +1161,7 @@ PYWRAP1(set_options) {
+     push_modifier_remap_to_glfw();
+     Py_XDECREF(global_state.options_object);
+     global_state.options_object = Py_NewRef(opts);
++    damage_invalidate_all();
+     Py_RETURN_NONE;
+ }
+ 
+@@ -1377,6 +1382,7 @@ PYWRAP1(change_background_opacity) {
+     WITH_OS_WINDOW(os_window_id)
+     os_window->background_opacity.alpha = opacity;
+     if (!os_window->redraw_count) os_window->redraw_count++;
++    damage_invalidate_all();
+     set_os_window_chrome(os_window); // on macOS titlebar opacity can depend on background_opacity
+     Py_RETURN_TRUE;
+     END_WITH_OS_WINDOW
+@@ -1638,6 +1644,7 @@ PYWRAP0(get_boss) {
+ }
+ 
+ PYWRAP0(apply_options_update) {
++    damage_invalidate_all();
+     for (size_t o = 0; o < global_state.num_os_windows; o++) {
+         OSWindow *os_window = global_state.os_windows + o;
+         get_platform_dependent_config_values(os_window->handle);
+@@ -1705,6 +1712,7 @@ PYWRAP1(patch_global_colors) {
+         if (OPT(url_color) != prev_url_color) mark_all_color_profiles_dirty();
+     }
+     if (PyErr_Occurred()) return NULL;
++    damage_invalidate_all();
+     Py_RETURN_NONE;
+ }
+ 
+@@ -1842,6 +1850,7 @@ pyset_background_image(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
+         END_WITH_OS_WINDOW
+     }
+     if (bgimage) free_bgimage(&bgimage, true);
++    damage_invalidate_all();
+     Py_RETURN_NONE;
+ }
+ 
+diff --git a/kitty/state.h b/kitty/state.h
+index 40c5de236..e2a2e667c 100644
+--- a/kitty/state.h
++++ b/kitty/state.h
+@@ -8,6 +8,7 @@
+ #include "data-types.h"
+ #include "animation.h"
+ #include "screen.h"
++#include "damage.h"
+ #include "monotonic.h"
+ #include "window_logo.h"
+ #include "base64.h"
+@@ -619,6 +620,15 @@ typedef struct OSWindow {
+     LiveResizeInfo live_resize;
+     bool has_pending_resizes, shown_once, ignore_resize_events;
+     unsigned int redraw_count;
++    struct {
++        uint64_t generation;     // damage_generation at the last presented frame, 0 = unknown
++        uint64_t border_sig;     // border colour/alpha inputs of the last presented frame
++        float trail_box[4];      // left, top, right, bottom in px of the last presented trail; all 0 = none
++        bool needs_layers;       // needs_layers of the last presented frame
++        bool full_overlay;       // a bell, drag or progress overlay was presented
++        bool custom_shaders;     // custom shaders drew the last presented frame
++        DamageList list;         // scratch for the frame being built
++    } damage;
+     WindowChromeState last_window_chrome;
+     struct {
+         float alpha;
+@@ -872,7 +882,7 @@ void init_shader_animation_state(OSWindow *os_window);
+ bool custom_shader_needs_render(const ShaderAnimState *before, const ShaderAnimState *after, ShaderAnimEventMask event_mask, monotonic_t now);
+ void map_pointer_position(const OSWindow *os_window, double *x, double *y);
+ void set_os_window_mouse_position(OSWindow *window, double x, double y);
+-void swap_window_buffers(OSWindow *w);
++bool swap_window_buffers(OSWindow *w, const DamageList *damage);
+ void take_screenshot_of_rectangular_region(OSWindow *os_window, Region region, unsigned char *dst_buf, unsigned *thumb_w, unsigned *thumb_h, bool no_scaling);
+ bool current_framebuffer_is_ok(void);
+ void request_drop_status_update(OSWindow *osw);
+diff --git a/kitty_tests/damage.py b/kitty_tests/damage.py
+new file mode 100644
+index 000000000..6b8f8ff4c
+--- /dev/null
++++ b/kitty_tests/damage.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python
++# License: GPLv3
++
++from kitty.fast_data_types import test_damage_list, test_damage_rows
++
++from .base import BaseTest
++
++
++class TestDamage(BaseTest):
++
++    def test_damage_list_merges_adjacent_rows(self):
++        full, reason, rects = test_damage_list(800, 600, [(0, 0, 800, 20), (0, 20, 800, 20), (0, 60, 800, 20)])
++        self.assertFalse(full)
++        self.assertEqual(rects, [(0, 0, 800, 40), (0, 60, 800, 20)])
++
++    def test_damage_list_clips_to_framebuffer(self):
++        full, reason, rects = test_damage_list(100, 100, [(-10, 90, 50, 30), (200, 0, 10, 10)])
++        self.assertFalse(full)
++        self.assertEqual(rects, [(0, 90, 40, 10)])
++
++    def test_damage_list_caps_rect_count(self):
++        many = [(0, i * 40, 10, 10) for i in range(40)]
++        full, reason, rects = test_damage_list(1000, 2000, many)
++        self.assertTrue(full)
++        self.assertEqual(reason, 'too many rects')
++        self.assertEqual(rects, [])
++
++    def test_damage_list_overlap_merge_same_column(self):
++        full, reason, rects = test_damage_list(800, 600, [(10, 10, 100, 30), (10, 30, 100, 30)])
++        self.assertEqual(rects, [(10, 10, 100, 50)])
++
++    def test_damage_rows_detects_changes(self):
++        before = [b'aaaa', b'bbbb', b'cccc']
++        after = [b'aaaa', b'bbbX', b'cccc']
++        self.assertEqual(test_damage_rows(before, after), [1])
++
++    def test_damage_rows_resize_dirties_everything(self):
++        self.assertEqual(test_damage_rows([b'a', b'b'], [b'a', b'b', b'c']), [0, 1, 2])
++
++    def test_damage_rows_blank(self):
++        self.assertEqual(test_damage_rows([None, b'x'], [None, None]), [1])
+-- 
+2.56.0
+

@@ -1,0 +1,138 @@
+name: "Build + bump kitty"
+
+# Builds the patched kitty (nix/pkgs/kitty: a pinned source plus four local
+# patches) for x86_64-linux and aarch64-linux, one job per architecture, in
+# parallel. The build includes kitty's own test suite and the install check
+# for the removed-working-directory patch.
+#
+# Each job first re-runs nvfetcher. While nix/pkgs/kitty/nvfetcher.toml pins a
+# commit (src.manual) that changes nothing and this is a plain build check.
+# Once the config tracks the latest release it is also the bump: the new
+# source is built on both architectures, and the regenerated _sources and Go
+# modules hash are committed only if BOTH builds pass.
+#
+# Separate from the other bump workflows and from the CI gate: kitty is a
+# heavy from-source build, and a failure here fails only this workflow.
+# Expected failures that need a human: a patch no longer applies to the new
+# release, or upstream added a build dependency nixpkgs' kitty lacks. A moved
+# go.mod is NOT one of them: heal-pnpm-hash.sh rewrites go-modules.hash.
+# Weekly because upstream releases land every few weeks.
+on:
+  schedule:
+    - cron: "24 5 * * 1"
+  push:
+    branches: [main, master]
+    paths:
+      - "nix/pkgs/kitty/**"
+      - ".github/workflows/update-kitty.yml"
+  # A rebased patch or a moved pin is built on both architectures before it
+  # merges. Nothing is committed from a pull request (see `commit`).
+  pull_request:
+    branches: [main, master]
+    paths:
+      - "nix/pkgs/kitty/**"
+      - ".github/workflows/update-kitty.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      # Let the other architecture finish: "fails on aarch64 only" is the
+      # useful answer, and a cancelled job hides it.
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    name: build (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    # C + Go build, docs, then the Python and Go test suites. Well under the
+    # 360-minute default so a hang fails fast.
+    timeout-minutes: 90
+    # actions: write only for the snapshot cache (cache-nix-action purges old
+    # entries through the API).
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # flake-attr is the patched kitty alone, not the merge gate: nothing in
+      # the gate depends on kitty, and the gate is x86_64-only. The attr `kitty`
+      # handed to the heal script resolves to packages.<this runner's system>.
+      # The Go modules are a fixed-output derivation, so both architectures
+      # compute the same hash. No cache guard (skip-if-uncached): building from
+      # source is the point of this workflow.
+      - name: Regenerate source + heal Go modules hash + build kitty
+        uses: ./.github/actions/nix-checks
+        with:
+          flake-attr: ".#legacyPackages.${{ matrix.system }}.ci.kitty"
+          # Own snapshot per architecture: the key has no architecture in it,
+          # and the two jobs would otherwise race to save one entry.
+          cache-key-prefix: "nix-kitty-${{ matrix.system }}"
+          skip-if-uncached: ""
+          # Read only: no bundle is pushed. A consumer builds kitty against its
+          # own nixpkgs, so this output path would not be the one it asks for.
+          cache-backend: ${{ vars.NIX_CACHE_BACKEND || 'snapshot' }}
+          cache-url: ${{ secrets.NIX_CACHE_URL }}
+          cache-read-token: ${{ secrets.NIX_CACHE_READ_TOKEN }}
+          cache-read-user: ${{ vars.NIX_CACHE_READ_USER }}
+          cache-public-keys: ${{ vars.NIX_CACHE_PUBLIC_KEYS }}
+          pre-build-command: >-
+            nix run nixpkgs#nvfetcher --
+            -c nix/pkgs/kitty/nvfetcher.toml
+            -o nix/pkgs/kitty/_sources
+            -k "$NVCHECKER_KEYFILE"
+            &&
+            scripts/heal-pnpm-hash.sh kitty nix/pkgs/kitty/go-modules.hash goModules
+
+      # One copy is enough: both jobs regenerate the same files. The paths
+      # share the root nix/pkgs/kitty, which is where `commit` unpacks them.
+      - name: Upload regenerated sources
+        if: ${{ matrix.system == 'x86_64-linux' && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kitty-sources
+          path: |
+            nix/pkgs/kitty/_sources
+            nix/pkgs/kitty/go-modules.hash
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs only when every matrix job passed, so a bump that builds on one
+  # architecture and breaks on the other is never committed.
+  commit:
+    needs: build
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download regenerated sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kitty-sources
+          path: nix/pkgs/kitty
+
+      - name: Commit bumped source
+        id: commit
+        uses: stefanzweifel/git-auto-commit-action@d0b01107b5db882071f96de5dd4b54961ea93f4c # v7.2.1
+        with:
+          commit_message: "chore: bump kitty source"
+          # ONE LINE only: the action does `read -r -a` on this input, which
+          # stops at the first newline.
+          file_pattern: "nix/pkgs/kitty/_sources/ nix/pkgs/kitty/go-modules.hash"
+          skip_push: true
+
+      - name: Push (rebase + retry)
+        if: ${{ steps.commit.outputs.changes_detected == 'true' }}
+        uses: ./.github/actions/push-retry

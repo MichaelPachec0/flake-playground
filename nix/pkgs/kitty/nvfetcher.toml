@@ -1,0 +1,28 @@
+# Source pin for the patched kitty (overlay.nix), tracked by nvfetcher.
+# Standalone (not nix/pkgs/playground/_sources) so kitty runs in its own
+# workflow (update-kitty.yml) and a failed bump (a patch no longer applies)
+# fails only that workflow.
+#
+# Regenerate (from the repo root):
+#   nix run nixpkgs#nvfetcher -- -c nix/pkgs/kitty/nvfetcher.toml -o nix/pkgs/kitty/_sources
+#   git add -AN nix/pkgs/kitty/_sources
+#
+# PINNED, not tracking latest: the partial-damage patches are verified on
+# 0.50.0 only, and patch 0002 does not apply to 0.51.x (rejected hunks in
+# kitty/screen.h, kitty/state.c and kitty/shaders.c). The pin is a commit, not
+# the tag: upstream moved the v0.50.0 tag after the release, and this is the
+# commit it moved to. nvfetcher reuses `version` as the git rev, so the
+# release number is carried separately in passthru.release.
+#
+# To track the latest stable release once the patches are rebased, replace
+# the src.manual and passthru lines with:
+#   src.github = "kovidgoyal/kitty"
+#   src.use_latest_release = true
+# Keep the "v" of the tag (no src.prefix): the tag is the git rev, and
+# overlay.nix strips the "v" for the version. nvfetcher pins only the source;
+# the Go modules hash lives in ./go-modules.hash and update-kitty.yml
+# recomputes it with scripts/heal-pnpm-hash.sh.
+[kitty]
+src.manual = "bb1aca6f279f1a5cfa3edd765a71650fe91b6472"
+fetch.github = "kovidgoyal/kitty"
+passthru = { release = "0.50.0" }
