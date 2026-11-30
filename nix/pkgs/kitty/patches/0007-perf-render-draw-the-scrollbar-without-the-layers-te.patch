@@ -1,0 +1,49 @@
+From 8d728f90911036ccd6cb3ee2e6205ba2232e02d4 Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Sun, 29 Nov 2026 11:28:40 -0800
+Subject: [PATCH 7/7] perf(render): draw the scrollbar without the layers
+ texture
+
+A visible scrollbar made the whole OS window render via the
+intermediate layers texture, which is then blitted to the window. By
+default the scrollbar is shown whenever a window is scrolled back. Draw
+it directly after the cells when nothing else needs layers. It is still
+blended in linear space, as sRGB conversion happens after blending.
+
+Damage reporting is unchanged: the scrollbar geometry and colours are
+part of the per window signature whichever way the window is rendered.
+---
+ kitty/shaders.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/kitty/shaders.c b/kitty/shaders.c
+index 64fedebe5..47d5bfcdc 100644
+--- a/kitty/shaders.c
++++ b/kitty/shaders.c
+@@ -2234,7 +2234,8 @@ draw_window_logo(const UIRenderData *ui) {
+ 
+ bool
+ screen_needs_rendering_in_layers(OSWindow *os_window, Window *w, Screen *screen) {
+-    const bool has_ui = w && ((screen->start_visual_bell_at | screen->start_drag_overlay_at) || has_scrollbar(w, screen) || has_progress_bar(screen) ||
++    // The scrollbar is not in this list, it is drawn without layers as well, see draw_cells_without_layers()
++    const bool has_ui = w && ((screen->start_visual_bell_at | screen->start_drag_overlay_at) || has_progress_bar(screen) ||
+                               has_hyperlink_target(os_window, w, screen) || has_window_number(w, screen) || w->window_logo.id);
+     GraphicsManager *grman = screen->paused_rendering.expires_at && screen->paused_rendering.grman ? screen->paused_rendering.grman : screen->grman;
+     return has_ui || grman_has_images(grman);
+@@ -2264,6 +2265,16 @@ call_cell_program(int program, const UIRenderData *ui, ssize_t vao_idx, bool for
+ static void
+ draw_cells_without_layers(const UIRenderData *ui, ssize_t vao_idx) {
+     call_cell_program(CELL_PROGRAM, ui, vao_idx, true, DRAW_BOTH_BG);
++    if (ui->window && has_scrollbar(ui->window, ui->screen)) {
++        // The scrollbar is shown whenever the window is scrolled back, by
++        // default, so it must not cause the whole OS Window to be rendered
++        // via the layers texture, which costs a lot more GPU time. It is
++        // blended with the cells in linear space here as well, as the
++        // conversion to sRGB happens after blending when sRGB output is on.
++        glEnable(GL_FRAMEBUFFER_SRGB);
++        draw_scrollbar(ui);
++        glDisable(GL_FRAMEBUFFER_SRGB);
++    }
+ }
+ 
+ static void

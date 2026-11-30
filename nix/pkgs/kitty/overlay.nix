@@ -1,4 +1,4 @@
-# kitty with five local patches, none of them upstream yet:
+# kitty with eight local patches, none of them upstream yet:
 #
 #   0001-0003  partial damage: kitty tells the compositor which rows changed
 #              instead of damaging the whole surface on every frame, which
@@ -9,7 +9,13 @@
 #              was presented without damage: a scrollbar that moved while
 #              synchronized output had rendering paused, and the frame that
 #              removes the last image.
-#   0005       removed working directory: a launch with no explicit directory
+#   0005       drag scroll past the window edge: wait for the rest of the
+#              20 ms scroll interval, not for the time already passed.
+#   0006       no repaint when the mouse moves within the URL it already
+#              hovers.
+#   0007       the scrollbar is drawn without the layers texture, so an
+#              always-visible scrollbar costs no extra GPU time.
+#   0008       removed working directory: a launch with no explicit directory
 #              reads kitty's own working directory in Child.__init__. If that
 #              directory was removed after kitty started, the lookup raised
 #              FileNotFoundError and every such launch failed. The patch
@@ -44,7 +50,10 @@ in {
         ./patches/0002-feat-report-partial-damage-to-the-compositor.patch
         ./patches/0003-feat-add-damage_tracking-option.patch
         ./patches/0004-fix-report-scrollbar-moves-after-a-pause-and-removal.patch
-        ./patches/0005-fix-launch-when-kitty-s-working-directory-was-removed.patch
+        ./patches/0005-fix-render-wait-for-the-rest-of-the-drag-scroll-inte.patch
+        ./patches/0006-fix-screen-do-not-repaint-when-the-mouse-moves-withi.patch
+        ./patches/0007-perf-render-draw-the-scrollbar-without-the-layers-te.patch
+        ./patches/0008-fix-launch-when-kitty-s-working-directory-was-removed.patch
       ];
     # The vendored Go modules are a fixed-output derivation of their own:
     # go.mod differs from the kitty in nixpkgs, so nixpkgs' vendorHash does not
@@ -57,7 +66,7 @@ in {
         inherit (source) src;
         vendorHash = lib.fileContents ./go-modules.hash;
       }).goModules;
-    # Patch 0005 can apply and compile yet never fire, so run the installed
+    # Patch 0008 can apply and compile yet never fire, so run the installed
     # Child from a working directory that no longer exists. nixpkgs' Python
     # builder runs kitty's test suite as the install check and calls this hook
     # at its end, so the suite still runs and the kitty under test is the

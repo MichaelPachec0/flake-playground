@@ -1,7 +1,7 @@
-From acb32e9071d1130d601fe3eb445b8d9b5c4ce928 Mon Sep 17 00:00:00 2001
+From ae27aa85c34c26e0fb33d5b68a0074040b26eb3b Mon Sep 17 00:00:00 2001
 From: Michael Pacheco <git@michaelpacheco.org>
 Date: Tue, 3 Nov 2026 06:50:40 -0800
-Subject: [PATCH 2/3] feat: report partial damage to the compositor
+Subject: [PATCH 2/7] feat: report partial damage to the compositor
 
 kitty redraws every frame in full and presented it with plain
 eglSwapBuffers, so Mesa sent full-surface damage and the compositor
@@ -1178,6 +1178,3 @@ index 000000000..6b8f8ff4c
 +
 +    def test_damage_rows_blank(self):
 +        self.assertEqual(test_damage_rows([None, b'x'], [None, None]), [1])
--- 
-2.56.0
-

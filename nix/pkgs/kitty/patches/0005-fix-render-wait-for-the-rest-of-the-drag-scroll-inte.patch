@@ -1,0 +1,28 @@
+From 2bd29409b837b0cface62d60d099fa1f5cfa335e Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Sun, 29 Nov 2026 11:28:39 -0800
+Subject: [PATCH 5/7] fix(render): wait for the rest of the drag scroll
+ interval
+
+While a selection is extended by dragging beyond the window, the screen
+is scrolled every 20 ms. When less than 20 ms had passed since the last
+step, the main loop was told to wake up after the time already elapsed,
+not after the time remaining. It therefore woke up several times per
+step, each time too early, instead of once.
+---
+ kitty/child-monitor.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kitty/child-monitor.c b/kitty/child-monitor.c
+index db85bd31d..2a01851d5 100644
+--- a/kitty/child-monitor.c
++++ b/kitty/child-monitor.c
+@@ -966,7 +966,7 @@ prepare_to_render_os_window(
+                         set_maximum_wait(ms_to_monotonic_t(20ll));
+                         needs_render = true;
+                     } else w->last_drag_scroll_at = 0;
+-                } else set_maximum_wait(now - w->last_drag_scroll_at);
++                } else set_maximum_wait(ms_to_monotonic_t(20ll) - (now - w->last_drag_scroll_at));
+             }
+             bool is_active_window = i == tab->active_window;
+             if (is_active_window) {

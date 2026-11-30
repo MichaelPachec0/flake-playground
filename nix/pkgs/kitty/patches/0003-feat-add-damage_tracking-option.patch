@@ -1,7 +1,7 @@
-From 3b70b49e6ddeadd40cf62cb83b1183abcab6f392 Mon Sep 17 00:00:00 2001
+From 752b29a87667ae19bfaa4d6602f2ee9777b52c94 Mon Sep 17 00:00:00 2001
 From: Michael Pacheco <git@michaelpacheco.org>
 Date: Tue, 3 Nov 2026 06:52:34 -0800
-Subject: [PATCH 3/3] feat: add damage_tracking option
+Subject: [PATCH 3/7] feat: add damage_tracking option
 
 damage_tracking yes|no|log (default yes) controls partial damage reporting.
 no restores full-surface damage on every frame. log adds a once-per-second
@@ -224,6 +224,3 @@ index 6b8f8ff4c..50808b94a 100644
 +            self.assertEqual(ans['damage_tracking'], value)
 +        from kitty.options.types import defaults
 +        self.assertEqual(defaults.damage_tracking, 'yes')
--- 
-2.56.0
-
