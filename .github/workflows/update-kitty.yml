@@ -1,7 +1,7 @@
 name: "Build + bump kitty"
 
 # Builds the patched kitty (nix/pkgs/kitty: the latest stable release plus
-# eight local patches) for x86_64-linux and aarch64-linux, one job per
+# sixteen local patches) for x86_64-linux and aarch64-linux, one job per
 # architecture, in parallel. The build includes kitty's own test suite and the
 # install check for the removed-working-directory patch.
 #

@@ -1,7 +1,7 @@
 From 2bd29409b837b0cface62d60d099fa1f5cfa335e Mon Sep 17 00:00:00 2001
 From: Michael Pacheco <git@michaelpacheco.org>
 Date: Sun, 29 Nov 2026 11:28:39 -0800
-Subject: [PATCH 5/7] fix(render): wait for the rest of the drag scroll
+Subject: [PATCH 05/15] fix(render): wait for the rest of the drag scroll
  interval
 
 While a selection is extended by dragging beyond the window, the screen
@@ -26,3 +26,6 @@ index db85bd31d..2a01851d5 100644
              }
              bool is_active_window = i == tab->active_window;
              if (is_active_window) {
+-- 
+2.56.0
+

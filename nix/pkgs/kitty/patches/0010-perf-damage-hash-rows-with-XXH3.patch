@@ -1,0 +1,53 @@
+From 3a7d6cade08a01e448127babe8a42e34eef9bb08 Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Mon, 30 Nov 2026 02:24:49 -0800
+Subject: [PATCH 10/15] perf(damage): hash rows with XXH3
+
+Every row of every redrawn window is hashed on every frame to find the
+rows that changed. The word at a time FNV-1a used for that is a single
+dependency chain and was the largest part of preparing a frame: with a
+spinner updating a 74 row window it took about 180 of the 300
+microseconds per frame, more than shaping the changed line and copying
+the cells to the GPU together. XXH3, which kitty already links, takes
+about a quarter of that.
+---
+ kitty/damage.c | 16 ++++++----------
+ 1 file changed, 6 insertions(+), 10 deletions(-)
+
+diff --git a/kitty/damage.c b/kitty/damage.c
+index 162facad3..fd14edfdf 100644
+--- a/kitty/damage.c
++++ b/kitty/damage.c
+@@ -3,6 +3,7 @@
+  */
+ #include "damage.h"
+ #include "state.h"
++#include <xxhash.h>
+ 
+ uint64_t damage_generation = 1;
+ 
+@@ -12,16 +13,11 @@ void damage_invalidate_all(void) { damage_generation++; }
+ 
+ uint64_t
+ damage_hash(const void *data, size_t len) {
+-    // FNV-1a over 64-bit words with an extra xorshift; a change detector, not a
+-    // cryptographic hash. Collisions would only under-report one row for one frame.
+-    const uint8_t *p = data;
+-    uint64_t h = 0xcbf29ce484222325ULL ^ (uint64_t)len;
+-    size_t i = 0;
+-    for (; i + 8 <= len; i += 8) {
+-        uint64_t w; memcpy(&w, p + i, 8);
+-        h ^= w; h *= 0x100000001b3ULL; h ^= h >> 29;
+-    }
+-    for (; i < len; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
++    // A change detector, not a cryptographic hash. Every row of every window
++    // that is redrawn is hashed on every frame, so this must be fast: XXH3 is
++    // several times faster than a word at a time FNV-1a on rows of cells.
++    // Collisions would only under-report one row for one frame.
++    const uint64_t h = XXH3_64bits(data, len);
+     return h == BLANK_ROW_HASH ? h + 1 : h;
+ }
+ 
+-- 
+2.56.0
+
