@@ -1,8 +1,8 @@
 From d9851028f2512e29534eb00dad9ecd40ba08c02f Mon Sep 17 00:00:00 2001
-From: rebase <rebase@localhost>
+From: Michael Pacheco <git@michaelpacheco.org>
 Date: Sun, 29 Nov 2026 05:01:21 -0800
-Subject: [PATCH 4/7] fix: report scrollbar moves after a pause and removal of
- the last image
+Subject: [PATCH 04/15] fix: report scrollbar moves after a pause and removal
+ of the last image
 
 Two cases where a changed frame was presented without damage covering
 the change, found by reading back every frame and comparing it with the
@@ -57,3 +57,6 @@ index 3777070c1..64fedebe5 100644
              sig = sig * 31u ^ damage_hash(bar, sizeof(bar));
          }
          screen->damage_uniform_sig = sig;
+-- 
+2.56.0
+

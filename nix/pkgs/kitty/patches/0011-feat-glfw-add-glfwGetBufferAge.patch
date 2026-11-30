@@ -1,0 +1,178 @@
+From 859af903ad094c9696d6a5d65d57516d3dc59eee Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Mon, 30 Nov 2026 02:26:16 -0800
+Subject: [PATCH 11/15] feat(glfw): add glfwGetBufferAge
+
+Returns the age of the back buffer of a window from EGL_EXT_buffer_age:
+the number of swaps since its contents were drawn, or zero when the
+contents are undefined, the extension is missing or the context is not
+EGL. With it a renderer can redraw only what changed since the frame the
+back buffer holds, instead of the whole window.
+
+eglQuerySurface() was declared as returning a string, it returns an
+EGLBoolean. Nothing called it until now.
+kitty/glfw-wrapper.{c,h} regenerated with glfw/glfw.py.
+---
+ glfw/context.c       | 11 +++++++++++
+ glfw/egl_context.c   | 12 ++++++++++++
+ glfw/egl_context.h   |  3 ++-
+ glfw/glfw3.h         | 11 +++++++++++
+ glfw/internal.h      |  2 ++
+ kitty/glfw-wrapper.c |  3 +++
+ kitty/glfw-wrapper.h |  4 ++++
+ 7 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/glfw/context.c b/glfw/context.c
+index db3e1d44b..5e92d1d46 100644
+--- a/glfw/context.c
++++ b/glfw/context.c
+@@ -390,6 +390,17 @@ glfwSwapBuffersWithDamage(GLFWwindow *handle, const int *rects, int count) {
+ #endif
+ }
+ 
++GLFWAPI int
++glfwGetBufferAge(GLFWwindow *handle) {
++    _GLFWwindow *window = (_GLFWwindow *)handle;
++    assert(window != NULL);
++
++    _GLFW_REQUIRE_INIT_OR_RETURN(0);
++
++    if (window->context.client == GLFW_NO_API || !window->context.bufferAge) return 0;
++    return window->context.bufferAge(window);
++}
++
+ GLFWAPI void
+ glfwSwapInterval(int interval) {
+     _GLFWwindow *window;
+diff --git a/glfw/egl_context.c b/glfw/egl_context.c
+index ee0ea9b72..258400268 100644
+--- a/glfw/egl_context.c
++++ b/glfw/egl_context.c
+@@ -189,6 +189,16 @@ swapBuffersWithDamageEGL(_GLFWwindow *window, const int *rects, int count) {
+ }
+ #undef GLFW_MAX_DAMAGE_RECTS
+ 
++static int
++bufferAgeEGL(_GLFWwindow *window) {
++    if (window != _glfwPlatformGetTls(&_glfw.contextSlot)) return 0;
++#define EGL_BUFFER_AGE_EXT 0x313D
++    EGLint age = 0;
++    if (!eglQuerySurface(_glfw.egl.display, window->context.egl.surface, EGL_BUFFER_AGE_EXT, &age)) return 0;
++#undef EGL_BUFFER_AGE_EXT
++    return age > 0 ? (int)age : 0;
++}
++
+ static void
+ swapIntervalEGL(int interval) {
+     eglSwapInterval(_glfw.egl.display, interval);
+@@ -372,6 +382,7 @@ _glfwInitEGL(void) {
+     if (!_glfw.egl.SwapBuffersWithDamage && extensionSupportedEGL("EGL_EXT_swap_buffers_with_damage"))
+         _glfw.egl.SwapBuffersWithDamage = (PFNEGLSWAPBUFFERSWITHDAMAGEPROC)eglGetProcAddress("eglSwapBuffersWithDamageEXT");
+     _glfw.egl.swap_with_damage = _glfw.egl.SwapBuffersWithDamage != NULL;
++    _glfw.egl.EXT_buffer_age = extensionSupportedEGL("EGL_EXT_buffer_age");
+ 
+     return true;
+ }
+@@ -588,6 +599,7 @@ _glfwCreateContextEGL(_GLFWwindow *window, const _GLFWctxconfig *ctxconfig, cons
+     window->context.makeCurrent = makeContextCurrentEGL;
+     window->context.swapBuffers = swapBuffersEGL;
+     window->context.swapBuffersWithDamage = _glfw.egl.swap_with_damage ? swapBuffersWithDamageEGL : NULL;
++    window->context.bufferAge = _glfw.egl.EXT_buffer_age ? bufferAgeEGL : NULL;
+     window->context.swapInterval = swapIntervalEGL;
+     window->context.extensionSupported = extensionSupportedEGL;
+     window->context.getProcAddress = getProcAddressEGL;
+diff --git a/glfw/egl_context.h b/glfw/egl_context.h
+index fe93d5949..78187089b 100644
+--- a/glfw/egl_context.h
++++ b/glfw/egl_context.h
+@@ -132,7 +132,7 @@ typedef EGLBoolean(EGLAPIENTRY *PFN_eglMakeCurrent)(EGLDisplay, EGLSurface, EGLS
+ typedef EGLBoolean(EGLAPIENTRY *PFN_eglSwapBuffers)(EGLDisplay, EGLSurface);
+ typedef EGLBoolean(EGLAPIENTRY *PFN_eglSwapInterval)(EGLDisplay, EGLint);
+ typedef const char *(EGLAPIENTRY *PFN_eglQueryString)(EGLDisplay, EGLint);
+-typedef const char *(EGLAPIENTRY *PFN_eglQuerySurface)(EGLDisplay, EGLSurface, EGLint, EGLint *);
++typedef EGLBoolean(EGLAPIENTRY *PFN_eglQuerySurface)(EGLDisplay, EGLSurface, EGLint, EGLint *);
+ typedef GLFWglproc(EGLAPIENTRY *PFN_eglGetProcAddress)(const char *);
+ #define eglGetConfigAttrib _glfw.egl.GetConfigAttrib
+ #define eglGetConfigs _glfw.egl.GetConfigs
+@@ -189,6 +189,7 @@ typedef struct _GLFWlibraryEGL {
+     bool EXT_platform_wayland;
+     bool EXT_present_opaque;
+     bool swap_with_damage;
++    bool EXT_buffer_age;
+     bool ANGLE_platform_angle;
+     bool ANGLE_platform_angle_opengl;
+     bool ANGLE_platform_angle_d3d;
+diff --git a/glfw/glfw3.h b/glfw/glfw3.h
+index 6bdbc4d5c..02b04aab3 100644
+--- a/glfw/glfw3.h
++++ b/glfw/glfw3.h
+@@ -5722,6 +5722,17 @@ GLFWAPI void glfwSwapBuffers(GLFWwindow *window);
+  */
+ GLFWAPI void glfwSwapBuffersWithDamage(GLFWwindow *window, const int *rects, int count);
+ 
++/*! @brief Returns the age of the back buffer of the window.
++ *
++ *  @param[in] window The window, whose context must be current.
++ *  @return The number of buffer swaps since the contents of the current back
++ *  buffer were drawn: 1 means it holds the previous frame. Zero means the
++ *  contents are undefined or the age is not known.
++ *
++ *  kitty extension.
++ */
++GLFWAPI int glfwGetBufferAge(GLFWwindow *window);
++
+ /*! @brief Sets the swap interval for the current context.
+  *
+  *  This function sets the swap interval for the current OpenGL or OpenGL ES
+diff --git a/glfw/internal.h b/glfw/internal.h
+index 21ec17b91..1b3bacac4 100644
+--- a/glfw/internal.h
++++ b/glfw/internal.h
+@@ -84,6 +84,7 @@ typedef struct _GLFWmutex _GLFWmutex;
+ typedef void (*_GLFWmakecontextcurrentfun)(_GLFWwindow *);
+ typedef void (*_GLFWswapbuffersfun)(_GLFWwindow *);
+ typedef void (*_GLFWswapbufferswithdamagefun)(_GLFWwindow *, const int *, int);
++typedef int (*_GLFWbufferagefun)(_GLFWwindow *);
+ typedef void (*_GLFWswapintervalfun)(int);
+ typedef int (*_GLFWextensionsupportedfun)(const char *);
+ typedef GLFWglproc (*_GLFWgetprocaddressfun)(const char *);
+@@ -399,6 +400,7 @@ struct _GLFWcontext {
+     _GLFWmakecontextcurrentfun makeCurrent;
+     _GLFWswapbuffersfun swapBuffers;
+     _GLFWswapbufferswithdamagefun swapBuffersWithDamage; // NULL: not supported
++    _GLFWbufferagefun bufferAge;                         // NULL: not supported
+     _GLFWswapintervalfun swapInterval;
+     _GLFWextensionsupportedfun extensionSupported;
+     _GLFWgetprocaddressfun getProcAddress;
+diff --git a/kitty/glfw-wrapper.c b/kitty/glfw-wrapper.c
+index c125dd9fd..de3193072 100644
+--- a/kitty/glfw-wrapper.c
++++ b/kitty/glfw-wrapper.c
+@@ -452,6 +452,9 @@ load_glfw(const char* path) {
+     *(void **) (&glfwSwapBuffersWithDamage_impl) = dlsym(handle, "glfwSwapBuffersWithDamage");
+     if (glfwSwapBuffersWithDamage_impl == NULL) fail("Failed to load glfw function glfwSwapBuffersWithDamage with error: %s", dlerror());
+ 
++    *(void **) (&glfwGetBufferAge_impl) = dlsym(handle, "glfwGetBufferAge");
++    if (glfwGetBufferAge_impl == NULL) fail("Failed to load glfw function glfwGetBufferAge with error: %s", dlerror());
++
+     *(void **) (&glfwSwapInterval_impl) = dlsym(handle, "glfwSwapInterval");
+     if (glfwSwapInterval_impl == NULL) fail("Failed to load glfw function glfwSwapInterval with error: %s", dlerror());
+ 
+diff --git a/kitty/glfw-wrapper.h b/kitty/glfw-wrapper.h
+index b37a080f7..0e57c3d36 100644
+--- a/kitty/glfw-wrapper.h
++++ b/kitty/glfw-wrapper.h
+@@ -2532,6 +2532,10 @@ typedef void (*glfwSwapBuffersWithDamage_func)(GLFWwindow*, const int*, int);
+ GFW_EXTERN glfwSwapBuffersWithDamage_func glfwSwapBuffersWithDamage_impl;
+ #define glfwSwapBuffersWithDamage glfwSwapBuffersWithDamage_impl
+ 
++typedef int (*glfwGetBufferAge_func)(GLFWwindow*);
++GFW_EXTERN glfwGetBufferAge_func glfwGetBufferAge_impl;
++#define glfwGetBufferAge glfwGetBufferAge_impl
++
+ typedef void (*glfwSwapInterval_func)(int);
+ GFW_EXTERN glfwSwapInterval_func glfwSwapInterval_impl;
+ #define glfwSwapInterval glfwSwapInterval_impl
+-- 
+2.56.0
+

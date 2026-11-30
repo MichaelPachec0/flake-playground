@@ -1,0 +1,280 @@
+From 5aaf09f3d81d14e55d5e768f3851c5deb628a4b8 Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Mon, 30 Nov 2026 04:23:57 -0800
+Subject: [PATCH 14/15] perf(render): upload only the rows of cells that
+ changed
+
+Whenever a screen was dirty, all of its rows were copied into a fresh
+GPU buffer, also when a single row had changed. Now, when the buffer is
+known to hold the rows that were last uploaded, only the span from the
+first to the last changed row is mapped and written.
+
+A row has changed when its line has to be rendered, or when its cells
+do not hash to the hash the damage tracking keeps for that row, which
+is that of the cells last uploaded for it. The modified flag of a line
+is not enough to tell: it means the line needs shaping, and erasing
+cells does not set it. Rows are hashed once to find the span, the rows
+written are hashed again after rendering them.
+
+The whole buffer is rewritten as before when it is new or resized, on a
+resize or reload, when the scroll position changed, while rendering is
+paused and on the first update after, with an IME overlay, and when
+more than half of the rows would be written anyway.
+
+With a spinner updating one row of a 74 row window, preparing the cell
+data of a frame took about 125 microseconds instead of 170.
+---
+ kitty/damage.c  |  3 ++
+ kitty/damage.h  |  1 +
+ kitty/gl.c      |  5 ++++
+ kitty/gl.h      |  1 +
+ kitty/screen.c  | 76 +++++++++++++++++++++++++++++++++++++++++++++----
+ kitty/screen.h  | 11 ++++++-
+ kitty/shaders.c | 19 +++++++++++--
+ 7 files changed, 106 insertions(+), 10 deletions(-)
+
+diff --git a/kitty/damage.c b/kitty/damage.c
+index f13392e15..387c3181d 100644
+--- a/kitty/damage.c
++++ b/kitty/damage.c
+@@ -40,6 +40,9 @@ damage_rows_set(DamageRows *dr, unsigned row, const void *data, size_t len) {
+     if (row < dr->count) dr->pending[row] = damage_hash(data, len);
+ }
+ 
++bool
++damage_hash_is_blank(uint64_t hash) { return hash == BLANK_ROW_HASH; }
++
+ void
+ damage_rows_set_blank(DamageRows *dr, unsigned row) {
+     if (row < dr->count) dr->pending[row] = BLANK_ROW_HASH;
+diff --git a/kitty/damage.h b/kitty/damage.h
+index 9f358e4cf..50d91b438 100644
+--- a/kitty/damage.h
++++ b/kitty/damage.h
+@@ -37,6 +37,7 @@ uint64_t damage_hash(const void *data, size_t len);
+ void damage_rows_resize(DamageRows *dr, unsigned count);
+ void damage_rows_set(DamageRows *dr, unsigned row, const void *data, size_t len);
+ void damage_rows_set_blank(DamageRows *dr, unsigned row);
++bool damage_hash_is_blank(uint64_t hash);
+ bool damage_rows_is_dirty(const DamageRows *dr, unsigned row);
+ void damage_rows_commit(DamageRows *dr);
+ void damage_rows_free(DamageRows *dr);
+diff --git a/kitty/gl.c b/kitty/gl.c
+index 116c0aba5..c2ffd9dde 100644
+--- a/kitty/gl.c
++++ b/kitty/gl.c
+@@ -709,6 +709,11 @@ alloc_vao_buffer(ssize_t vao_idx, GLsizeiptr size, size_t bufnum, GLenum usage)
+     return buf_idx;
+ }
+ 
++unsigned
++vao_buffer_id(ssize_t vao_idx, size_t bufnum) {
++    return buffers[vaos[vao_idx].buffers[bufnum]].id;
++}
++
+ void *
+ map_vao_buffer_for_write_only(ssize_t vao_idx, size_t bufnum, int offset, unsigned size) {
+     ssize_t buf_idx = vaos[vao_idx].buffers[bufnum];
+diff --git a/kitty/gl.h b/kitty/gl.h
+index b317275b1..c7a5ac19f 100644
+--- a/kitty/gl.h
++++ b/kitty/gl.h
+@@ -81,6 +81,7 @@ void *alloc_and_map_vao_buffer(ssize_t vao_idx, GLsizeiptr size, size_t bufnum);
+ void *alloc_and_map_vao_buffer_for_full_rewrite(ssize_t vao_idx, GLsizeiptr size, size_t bufnum);
+ void unmap_vao_buffer(ssize_t vao_idx, size_t bufnum);
+ void *map_vao_buffer(ssize_t vao_idx, size_t bufnum, GLenum access);
++unsigned vao_buffer_id(ssize_t vao_idx, size_t bufnum);
+ void *map_vao_buffer_for_write_only(ssize_t vao_idx, size_t bufnum, int offset, unsigned size);
+ void bind_program(int program);
+ void bind_vertex_array(ssize_t vao_idx);
+diff --git a/kitty/screen.c b/kitty/screen.c
+index a51bd8911..55f0fa871 100644
+--- a/kitty/screen.c
++++ b/kitty/screen.c
+@@ -4445,9 +4445,62 @@ screen_update_only_line_graphics_data(Screen *self) {
+     }
+ }
+ 
++static bool
++cell_row_is_dirty(const Screen *self, const Line *linep, index_type lnum, bool cursor_has_moved) {
++    return linep->attrs.has_dirty_text || (cursor_has_moved && (self->cursor->y == lnum || self->last_rendered.cursor.y == lnum));
++}
++
++// Find the rows of the GPU cell buffer that have to be uploaded again, when
++// the buffer is known to hold what was last uploaded: the rows whose line has
++// to be rendered, and those whose cells do not hash to what the row holds.
++// The modified state of a line cannot be used for this, erasing cells does
++// not set it. Returns false when the whole buffer has to be rewritten.
++// Otherwise the rows are num_rows rows starting at first_row, which may be
++// none. buffer identifies the GPU buffer and its size. Must be followed by
++// screen_update_cell_data().
++bool
++screen_cell_data_dirty_rows(Screen *self, bool cursor_has_moved, uint64_t buffer, unsigned *first_row, unsigned *num_rows) {
++#define CU self->cell_upload
++    if (!CU.valid || CU.buffer != buffer || CU.columns != self->columns) return false;
++    if (self->paused_rendering.expires_at || screen_is_overlay_active(self)) return false;
++    clamp_scroll_position(self);
++    if (self->scroll_changed) return false;
++    const unsigned int render_lines = render_lines_for_screen(self);
++    if (self->damage_rows.count != render_lines) return false;
++    const int render_row_offset = pixel_scroll_enabled(self);
++    const size_t row_size = sizeof(GPUCell) * self->columns;
++    unsigned first = render_lines, last = 0;
++    Line line = {.text_cache = self->text_cache};
++    for (unsigned int render_row = 0; render_row < render_lines; render_row++) {
++        bool is_history = false;
++        index_type lnum = 0;
++        const Line *linep = render_line_for_virtual_y(self, (int)render_row - render_row_offset, &line, &lnum, &is_history);
++        const uint64_t uploaded = self->damage_rows.pending[render_row];
++        const bool dirty = linep ?
++            (linep->attrs.has_image_placeholders || (is_history ? linep->attrs.has_dirty_text : cell_row_is_dirty(self, linep, lnum, cursor_has_moved)) ||
++             damage_hash(linep->gpu_cells, row_size) != uploaded)
++            : !damage_hash_is_blank(uploaded);
++        if (dirty) {
++            if (render_row < first) first = render_row;
++            last = render_row;
++        }
++    }
++    if (first > last) { *first_row = 0; *num_rows = 0; return true; }
++    // Rewriting the whole buffer lets the driver hand out fresh storage, which
++    // is cheaper than updating most of it in place
++    if ((last - first + 1) * 2 > render_lines) return false;
++    *first_row = first; *num_rows = last - first + 1;
++    return true;
++}
++
++// address is where the cells of row first_row go when only_rows is set, the
++// start of the buffer otherwise. Every row written is written in full.
+ void
+-screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_data, bool cursor_has_moved) {
++screen_update_cell_data(
++    Screen *self, void *address, FONTS_DATA_HANDLE fonts_data, bool cursor_has_moved, uint64_t buffer, bool only_rows, unsigned first_row,
++    unsigned num_rows) {
+     if (self->paused_rendering.expires_at) {
++        CU.valid = false; // the buffer holds the rows of the pause snapshot
+         if (!self->paused_rendering.cell_data_updated) {
+             LineBuf *linebuf = self->paused_rendering.linebuf;
+             // The GPU buffer was invalidated so every row must be written. The
+@@ -4481,16 +4534,21 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+     self->scroll_changed = false;
+     const unsigned int render_lines = render_lines_for_screen(self);
+     const int render_row_offset = pixel_scroll_enabled(self);
+-    if (self->damage_rows.count != render_lines) damage_rows_resize(&self->damage_rows, render_lines);
++    if (!only_rows) {
++        if (self->damage_rows.count != render_lines) damage_rows_resize(&self->damage_rows, render_lines);
++        CU.valid = false;
++        first_row = 0; num_rows = render_lines;
++    }
+     if (force_history_render) self->damage_full = true; // history rows are re-rendered wholesale
+     Line line = {.text_cache = self->text_cache};
+-    for (unsigned int render_row = 0; render_row < render_lines; render_row++) {
++    for (unsigned int render_row = first_row; render_row < first_row + num_rows && render_row < render_lines; render_row++) {
+         const int virtual_y = (int)render_row - render_row_offset;
++        const unsigned dest_row = render_row - first_row;
+         bool is_history = false;
+         index_type lnum = 0;
+         Line *linep = render_line_for_virtual_y(self, virtual_y, &line, &lnum, &is_history);
+         if (linep == NULL) {
+-            update_line_data_blank(self->columns, render_row, address);
++            update_line_data_blank(self->columns, dest_row, address);
+             damage_rows_set_blank(&self->damage_rows, render_row);
+             continue;
+         }
+@@ -4504,7 +4562,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+                 historybuf_mark_line_clean(self->historybuf, lnum);
+             }
+         } else {
+-            if (linep->attrs.has_dirty_text || (cursor_has_moved && (self->cursor->y == lnum || self->last_rendered.cursor.y == lnum))) {
++            if (cell_row_is_dirty(self, linep, lnum, cursor_has_moved)) {
+                 render_line(fonts_data, linep, lnum, self->cursor, self->disable_ligatures, self->lc);
+                 screen_render_line_graphics(self, linep, virtual_y - (int)self->scrolled_by);
+                 if (linep->attrs.has_dirty_text && screen_has_marker(self)) mark_text_in_line(self->marker, linep, &self->as_ansi_buf);
+@@ -4512,7 +4570,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+                 linebuf_mark_line_clean(self->linebuf, lnum);
+             }
+         }
+-        update_line_data(linep, render_row, address);
++        update_line_data(linep, dest_row, address);
+         damage_rows_set(&self->damage_rows, render_row, linep->gpu_cells, linep->xnum * sizeof(GPUCell));
+     }
+     if (is_overlay_active && self->overlay_line.ynum + self->scrolled_by < self->lines) {
+@@ -4523,6 +4581,12 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
+         }
+         update_overlay_line_data(self, address);
+     }
++    if (!only_rows) {
++        // With an overlay the buffer does not hold the cells of the line it is drawn over
++        CU.valid = !is_overlay_active;
++        CU.buffer = buffer; CU.columns = self->columns;
++    }
++#undef CU
+ }
+ 
+ static bool
+diff --git a/kitty/screen.h b/kitty/screen.h
+index de2cdf970..872e04811 100644
+--- a/kitty/screen.h
++++ b/kitty/screen.h
+@@ -168,6 +168,14 @@ typedef struct {
+     // presented frame (set in child-monitor.c)
+     int damage_cursor_rect_presented[4];
+     bool damage_overlay_now, damage_overlay_presented;
++    // Whether the GPU cell buffer holds, row for row, the cells that the
++    // pending hashes in damage_rows are of, so that only rows with another
++    // hash have to be uploaded. buffer and columns are what that is true for.
++    struct {
++        uint64_t buffer;
++        unsigned columns;
++        bool valid;
++    } cell_upload;
+     // The progress bar: a signature of what it shows and the framebuffer px
+     // rect {x, y, w, h} of its track, zero when there is none (set in shaders.c)
+     uint64_t damage_progress_sig, damage_progress_sig_presented;
+@@ -386,7 +394,8 @@ bool screen_is_selection_dirty(Screen *self);
+ bool screen_has_selection(Screen *);
+ bool screen_is_cell_selected(Screen *, index_type x, index_type y);
+ bool screen_invert_colors(Screen *self);
+-void screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE, bool cursor_has_moved);
++bool screen_cell_data_dirty_rows(Screen *self, bool cursor_has_moved, uint64_t buffer, unsigned *first_row, unsigned *num_rows);
++void screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE, bool cursor_has_moved, uint64_t buffer, bool only_rows, unsigned first_row, unsigned num_rows);
+ bool screen_is_cursor_visible(const Screen *self);
+ unsigned screen_multi_cursor_count(const Screen *self);
+ bool screen_selection_range_for_line(Screen *self, index_type y, index_type *start, index_type *end);
+diff --git a/kitty/shaders.c b/kitty/shaders.c
+index 6aa67f2af..825bb2f02 100644
+--- a/kitty/shaders.c
++++ b/kitty/shaders.c
+@@ -1395,14 +1395,27 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
+     {                                                                                                  \
+         const unsigned int render_lines = render_lines_for_screen(screen);                             \
+         sz = sizeof(GPUCell) * render_lines * screen->columns;                                         \
+-        address = alloc_and_map_vao_buffer_for_full_rewrite(vao_idx, sz, cell_data_buffer);            \
+-        screen_update_cell_data(screen, address, fonts_data, disable_ligatures && cursor_pos_changed); \
+-        unmap_vao_buffer(vao_idx, cell_data_buffer);                                                   \
++        /* identifies the buffer and its size: a new or resized one holds nothing */                  \
++        const uint64_t buffer = ((uint64_t)vao_buffer_id(vao_idx, cell_data_buffer) << 40) ^ sz;       \
++        const size_t row_sz = sizeof(GPUCell) * screen->columns;                                       \
++        const bool cursor_moved = disable_ligatures && cursor_pos_changed;                             \
++        unsigned first_row = 0, num_rows = 0;                                                          \
++        if (!force_full_upload && screen_cell_data_dirty_rows(screen, cursor_moved, buffer, &first_row, &num_rows)) { \
++            address = NULL;                                                                            \
++            if (num_rows) address = map_vao_buffer_for_write_only(vao_idx, cell_data_buffer, (int)(first_row * row_sz), (unsigned)(num_rows * row_sz)); \
++            screen_update_cell_data(screen, address, fonts_data, cursor_moved, buffer, true, first_row, num_rows); \
++            if (num_rows) unmap_vao_buffer(vao_idx, cell_data_buffer);                                 \
++        } else {                                                                                       \
++            address = alloc_and_map_vao_buffer_for_full_rewrite(vao_idx, sz, cell_data_buffer);        \
++            screen_update_cell_data(screen, address, fonts_data, cursor_moved, buffer, false, 0, 0);   \
++            unmap_vao_buffer(vao_idx, cell_data_buffer);                                               \
++        }                                                                                              \
+         address = NULL;                                                                                \
+         changed = true;                                                                                \
+     }
+ 
+     if (screen->reload_all_gpu_data) screen->damage_full = true;
++    const bool force_full_upload = screen->reload_all_gpu_data || screen_resized || screen->paused_rendering.expires_at;
+     if (screen->paused_rendering.expires_at) {
+         if (!screen->paused_rendering.cell_data_updated) update_cell_data;
+     } else if (screen->reload_all_gpu_data || screen->scroll_changed || screen->is_dirty || screen_resized || (disable_ligatures && cursor_pos_changed))
+-- 
+2.56.0
+

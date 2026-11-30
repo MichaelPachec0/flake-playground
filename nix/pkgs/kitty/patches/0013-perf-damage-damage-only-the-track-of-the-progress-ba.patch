@@ -1,0 +1,245 @@
+From 1650a0fc1505ba9209414ab268c71aaa6027615f Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Mon, 30 Nov 2026 03:29:49 -0800
+Subject: [PATCH 13/15] perf(damage): damage only the track of the progress bar
+
+While a window showed an OSC 9;4 progress bar, every frame of its OS
+window was reported to the compositor as fully damaged, as for the
+visual bell, and so was also drawn in full. That held for as long as
+the progress state was set, even with a bar that did not change.
+
+The progress bar now has a damage signature of its own (state, percent,
+colors and the rect of its track) next to the rect itself, computed in
+damage_prepare_screen(). A frame damages the track when the signature
+changed, both where the bar is and where it was, and in every frame
+while the bar is indeterminate, as that one is animated. The rect comes
+from progress_bar_track(), which draw_progress_bar() now uses as well,
+so drawing and damage cannot disagree.
+
+Measured with a 1200x1300 window on Hyprland, a bar at 50% and one row
+updating 10 times a second: GPU busy time of the compositor went from
+10.3% to 0.3%, that of kitty from 1.7% to 0.9%. With an indeterminate
+bar and otherwise idle content the compositor went from about 65% to
+1.3%; it had been limiting kitty to 47 to 72 frames a second, now the
+animation runs at its intended 100.
+---
+ kitty/child-monitor.c |  15 ++++--
+ kitty/screen.h        |   5 ++
+ kitty/shaders.c       | 108 +++++++++++++++++++++++++++---------------
+ kitty/state.h         |   2 +-
+ 4 files changed, 86 insertions(+), 44 deletions(-)
+
+diff --git a/kitty/child-monitor.c b/kitty/child-monitor.c
+index 0b0976fcc..422f516e9 100644
+--- a/kitty/child-monitor.c
++++ b/kitty/child-monitor.c
+@@ -1211,6 +1211,13 @@ damage_add_screen(DamageList *dl, WindowRenderData *rd, const Window *w, const W
+     if (cw <= 0 || ch <= 0) WHOLE_WINDOW;
+     if (s->damage_full || s->damage_overlay_now || s->damage_overlay_presented || s->damage_uniform_sig != s->damage_uniform_sig_presented)
+         WHOLE_WINDOW;
++    if (s->damage_progress_animated || s->damage_progress_sig != s->damage_progress_sig_presented) {
++        // where the progress bar is and where it was: it is drawn in the
++        // spaces of the window, so do not clip to the cell area
++        const int *a = s->damage_progress_rect, *b = s->damage_progress_rect_presented;
++        if (a[2] > 0 && a[3] > 0) damage_list_add(dl, a[0], a[1], a[2], a[3]);
++        if (b[2] > 0 && b[3] > 0) damage_list_add(dl, b[0], b[1], b[2], b[3]);
++    }
+     const CursorRenderInfo *now = &s->cursor_render_info, *was = &s->damage_cursor_presented;
+     const bool was_valid = s->damage_cursor_presented_valid;
+     if (now->multicursor_count || (was_valid && was->multicursor_count)) WHOLE_WINDOW;
+@@ -1262,6 +1269,8 @@ damage_commit_screen(WindowRenderData *rd) {
+     damage_cursor_rect(s, rd, s->damage_cursor_rect_presented);
+     s->damage_cursor_presented_valid = true;
+     s->damage_overlay_presented = s->damage_overlay_now;
++    s->damage_progress_sig_presented = s->damage_progress_sig;
++    memcpy(s->damage_progress_rect_presented, s->damage_progress_rect, sizeof(s->damage_progress_rect));
+     s->damage_overlay_now = false;
+ }
+ 
+@@ -1363,9 +1372,7 @@ collect_os_window_damage(
+     for (unsigned int i = 0; i < tab->num_windows; i++) {
+         Window *w = tab->windows + i;
+         if (!w->visible || !WD.screen) continue;
+-        if (WD.screen->start_visual_bell_at || WD.screen->start_drag_overlay_at ||
+-            (OPT(progress_bar) != PROGRESS_BAR_HIDDEN && WD.screen->progress_state != PROGRESS_STATE_UNSET))
+-            full_overlay = true;
++        if (WD.screen->start_visual_bell_at || WD.screen->start_drag_overlay_at) full_overlay = true;
+     }
+     *full_overlay_out = full_overlay;
+     if (dmode == DAMAGE_MODE_NO) damage_list_full(dl, "disabled");
+@@ -1381,7 +1388,7 @@ collect_os_window_damage(
+     // Also the frame after they stop: it no longer shows their effect
+     else if (os_window->shader_anim.has_active_shaders || os_window->damage.custom_shaders) damage_list_full(dl, "custom shaders");
+     else if (global_state.thumbnail_callback.os_window == os_window->id) damage_list_full(dl, "thumbnail");
+-    else if (full_overlay || os_window->damage.full_overlay) damage_list_full(dl, "bell, drag or progress overlay");
++    else if (full_overlay || os_window->damage.full_overlay) damage_list_full(dl, "bell or drag overlay");
+     if (!dl->full) {
+         if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) damage_add_screen(dl, &TD, NULL, NULL);
+         for (unsigned int i = 0; i < tab->num_windows && !dl->full; i++) {
+diff --git a/kitty/screen.h b/kitty/screen.h
+index bd6f207f7..de2cdf970 100644
+--- a/kitty/screen.h
++++ b/kitty/screen.h
+@@ -168,6 +168,11 @@ typedef struct {
+     // presented frame (set in child-monitor.c)
+     int damage_cursor_rect_presented[4];
+     bool damage_overlay_now, damage_overlay_presented;
++    // The progress bar: a signature of what it shows and the framebuffer px
++    // rect {x, y, w, h} of its track, zero when there is none (set in shaders.c)
++    uint64_t damage_progress_sig, damage_progress_sig_presented;
++    int damage_progress_rect[4], damage_progress_rect_presented[4];
++    bool damage_progress_animated;
+     Cursor *cursor;
+     Savepoint main_savepoint, alt_savepoint;
+     PyObject *callbacks, *test_child;
+diff --git a/kitty/shaders.c b/kitty/shaders.c
+index a9a11be16..6aa67f2af 100644
+--- a/kitty/shaders.c
++++ b/kitty/shaders.c
+@@ -2010,6 +2010,54 @@ has_progress_bar(Screen *screen) {
+     return screen && screen->progress_state != PROGRESS_STATE_UNSET;
+ }
+ 
++// The rect of the progress bar track in framebuffer pixels, top left origin.
++// Everything the progress bar draws is inside it. Used for drawing and for
++// damage tracking, which must agree.
++static bool
++progress_bar_track(
++    const Window *window, GLsizei screen_left, GLsizei screen_top, GLsizei screen_width, GLsizei screen_height, unsigned cell_width, GLsizei *track_left,
++    GLsizei *track_top, GLsizei *track_width, GLsizei *track_height) {
++    const GLsizei bar_thickness_px = (GLsizei)(OPT(scrollbar_width) * cell_width);
++    const GLsizei gap_px = (GLsizei)(OPT(scrollbar_gap) * cell_width);
++    if (bar_thickness_px < 1) return false;
++
++    // Calculate window boundaries including padding
++    const GLsizei window_left_edge = screen_left - (GLsizei)window->render_data.geometry.spaces.left;
++    const GLsizei window_top_edge = screen_top - (GLsizei)window->render_data.geometry.spaces.top;
++    const GLsizei window_width = screen_width + (GLsizei)(window->render_data.geometry.spaces.left + window->render_data.geometry.spaces.right);
++    const GLsizei window_height = screen_height + (GLsizei)(window->render_data.geometry.spaces.top + window->render_data.geometry.spaces.bottom);
++
++    // Position the track depending on the chosen edge
++    switch (OPT(progress_bar)) {
++        case PROGRESS_BAR_BOTTOM:
++            *track_left = window_left_edge + gap_px;
++            *track_width = window_width - 2 * gap_px;
++            *track_height = bar_thickness_px;
++            *track_top = window_top_edge + window_height - bar_thickness_px - gap_px;
++            break;
++        case PROGRESS_BAR_TOP:
++            *track_left = window_left_edge + gap_px;
++            *track_width = window_width - 2 * gap_px;
++            *track_height = bar_thickness_px;
++            *track_top = window_top_edge + gap_px;
++            break;
++        case PROGRESS_BAR_LEFT:
++            *track_left = window_left_edge + gap_px;
++            *track_width = bar_thickness_px;
++            *track_top = window_top_edge + gap_px;
++            *track_height = window_height - 2 * gap_px;
++            break;
++        case PROGRESS_BAR_RIGHT:
++            *track_left = window_left_edge + window_width - bar_thickness_px - gap_px;
++            *track_width = bar_thickness_px;
++            *track_top = window_top_edge + gap_px;
++            *track_height = window_height - 2 * gap_px;
++            break;
++        default: return false;
++    }
++    return *track_width > 0 && *track_height > 0;
++}
++
+ static void
+ draw_progress_handle(
+     const UIRenderData *ui,
+@@ -2098,47 +2146,12 @@ draw_progress_bar(const UIRenderData *ui) {
+     color_type track_color = scrollbar_color(screen, OPT(scrollbar_track_color));
+     float opacity = OPT(scrollbar_handle_opacity);
+     float track_opacity = OPT(scrollbar_track_hover_opacity);
+-    GLsizei bar_thickness_px = (GLsizei)(OPT(scrollbar_width) * ui->cell_width);
+-    GLsizei gap_px = (GLsizei)(OPT(scrollbar_gap) * ui->cell_width);
+     unsigned bar_radius = (unsigned)(OPT(scrollbar_radius) * ui->cell_width);
+-    if (bar_thickness_px < 1) return;
+-
+-    // Calculate window boundaries including padding
+-    GLsizei window_left_edge = ui->screen_left - (GLsizei)window->render_data.geometry.spaces.left;
+-    GLsizei window_top_edge = ui->screen_top - (GLsizei)window->render_data.geometry.spaces.top;
+-    GLsizei window_width = ui->screen_width + (GLsizei)(window->render_data.geometry.spaces.left + window->render_data.geometry.spaces.right);
+-    GLsizei window_height = ui->screen_height + (GLsizei)(window->render_data.geometry.spaces.top + window->render_data.geometry.spaces.bottom);
+-
+-    // Position the track depending on the chosen edge
+     GLsizei track_left, track_top, track_width, track_height;
+-    switch (pos) {
+-        case PROGRESS_BAR_BOTTOM:
+-            track_left = window_left_edge + gap_px;
+-            track_width = window_width - 2 * gap_px;
+-            track_height = bar_thickness_px;
+-            track_top = window_top_edge + window_height - bar_thickness_px - gap_px;
+-            break;
+-        case PROGRESS_BAR_TOP:
+-            track_left = window_left_edge + gap_px;
+-            track_width = window_width - 2 * gap_px;
+-            track_height = bar_thickness_px;
+-            track_top = window_top_edge + gap_px;
+-            break;
+-        case PROGRESS_BAR_LEFT:
+-            track_left = window_left_edge + gap_px;
+-            track_width = bar_thickness_px;
+-            track_top = window_top_edge + gap_px;
+-            track_height = window_height - 2 * gap_px;
+-            break;
+-        case PROGRESS_BAR_RIGHT:
+-            track_left = window_left_edge + window_width - bar_thickness_px - gap_px;
+-            track_width = bar_thickness_px;
+-            track_top = window_top_edge + gap_px;
+-            track_height = window_height - 2 * gap_px;
+-            break;
+-        default: return;
+-    }
+-    if (track_width <= 0 || track_height <= 0) return;
++    if (!progress_bar_track(
++            window, ui->screen_left, ui->screen_top, ui->screen_width, ui->screen_height, ui->cell_width, &track_left, &track_top, &track_width,
++            &track_height))
++        return;
+ 
+     // Calculate fill fraction and indeterminate animation
+     float fill_fraction = 0.0f;
+@@ -2652,6 +2665,23 @@ damage_prepare_screen(const WindowRenderData *srd, OSWindow *os_window, bool is_
+         sig = sig * 31u ^ damage_hash(bar, sizeof(bar));
+     }
+     screen->damage_uniform_sig = sig;
++    // The progress bar is damaged on its own: only its track, and only when
++    // what it shows changes. The indeterminate bar moves in every frame.
++    screen->damage_progress_sig = 0;
++    screen->damage_progress_animated = false;
++    memset(screen->damage_progress_rect, 0, sizeof(screen->damage_progress_rect));
++    GLsizei tl, tt, tw, th;
++    if (window && has_progress_bar(screen) && os_window->fonts_data && progress_bar_track(
++            window, srd->geometry.left, srd->geometry.top, srd->geometry.right - srd->geometry.left, srd->geometry.bottom - srd->geometry.top,
++            os_window->fonts_data->fcm.cell_width, &tl, &tt, &tw, &th)) {
++        const uint32_t bar[] = {
++            screen->progress_state, screen->progress_percent, scrollbar_color(screen, OPT(scrollbar_handle_color)),
++            scrollbar_color(screen, OPT(scrollbar_track_color)), (uint32_t)tl, (uint32_t)tt, (uint32_t)tw, (uint32_t)th};
++        screen->damage_progress_sig = damage_hash(bar, sizeof(bar)) | 1u;
++        screen->damage_progress_animated = screen->progress_state == PROGRESS_STATE_INDETERMINATE;
++        screen->damage_progress_rect[0] = tl; screen->damage_progress_rect[1] = tt;
++        screen->damage_progress_rect[2] = tw; screen->damage_progress_rect[3] = th;
++    }
+     // These are drawn over the whole window and are not part of the above
+     if (has_hyperlink_target(os_window, window, screen) || has_window_number(window, screen)) screen->damage_overlay_now = true;
+ }
+diff --git a/kitty/state.h b/kitty/state.h
+index 7b63a8543..f7e688f73 100644
+--- a/kitty/state.h
++++ b/kitty/state.h
+@@ -635,7 +635,7 @@ typedef struct OSWindow {
+         uint64_t border_sig;     // border colour/alpha inputs of the last presented frame
+         float trail_box[4];      // left, top, right, bottom in px of the last presented trail; all 0 = none
+         bool needs_layers;       // needs_layers of the last presented frame
+-        bool full_overlay;       // a bell, drag or progress overlay was presented
++        bool full_overlay;       // a bell or drag overlay was presented
+         bool custom_shaders;     // custom shaders drew the last presented frame
+         DamageList list;         // scratch for the frame being built
+         // The damage of the last presented frames, newest first. One entry
+-- 
+2.56.0
+

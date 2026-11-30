@@ -1,8 +1,8 @@
 From 7b9a42c5cbe15df273306ca99bdead5ed0b55eb8 Mon Sep 17 00:00:00 2001
 From: Michael Pacheco <git@michaelpacheco.org>
 Date: Sun, 29 Nov 2026 11:28:39 -0800
-Subject: [PATCH 6/7] fix(screen): do not repaint when the mouse moves within a
- hovered URL
+Subject: [PATCH 06/15] fix(screen): do not repaint when the mouse moves within
+ a hovered URL
 
 screen_detect_url() runs on every mouse motion event. It cleared the URL
 ranges and created them anew, which reset their last_rendered state, so
@@ -110,3 +110,6 @@ index 6f2a406cf..f89d00f31 100644
      def test_link_hover_modifiers(self):
          s = self.create_screen(cols=60)
          s.draw('https://example.invalid/')
+-- 
+2.56.0
+

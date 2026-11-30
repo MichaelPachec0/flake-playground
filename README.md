@@ -179,9 +179,9 @@ Build one with `nix build .#legacyPackages.x86_64-linux.playground.<name>`.
   `pkgs.vimPlugins.<name>` resolves for consumers. This is the drop-in for
   `nix-config`'s old `local` overlay.
 - `kitty` - replaces `pkgs.kitty` with the latest stable kitty release (tracked by
-  nvfetcher, bumped weekly by `update-kitty.yml`) carrying eight local
+  nvfetcher, bumped weekly by `update-kitty.yml`) carrying sixteen local
   patches: partial damage reporting to the compositor (option
-  `damage_tracking yes|no|log`), three fixes for needless repaints, and a fix
+  `damage_tracking yes|no|log`), fixes for needless repaints and redraws, and a fix
   for launches after kitty's working directory was removed. Opt-in, not part of `default`: it rebuilds kitty from
   source and needs a nixpkgs-unstable with `buildGo126Module`. Also available
   as `packages.{x86_64,aarch64}-linux.kitty`; built by `update-kitty.yml`, not

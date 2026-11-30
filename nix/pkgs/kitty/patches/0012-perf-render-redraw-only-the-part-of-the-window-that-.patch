@@ -1,0 +1,703 @@
+From f5c9df76e44fd77652ebadd86a1531de4f1a3d4e Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Mon, 30 Nov 2026 02:41:57 -0800
+Subject: [PATCH 12/15] perf(render): redraw only the part of the window that
+ changed
+
+Every frame redrew the whole OS window, even when a single row changed:
+damage tracking only told the compositor about it. When the OS window is
+rendered without layers nothing clears the back buffer and every draw
+replaces what it covers, so drawing can be limited with a scissor to the
+part of the back buffer that is out of date.
+
+That part is the damage of the frame being rendered plus the damage of
+the frames presented since the one the back buffer holds, which is
+known from its age (glfwGetBufferAge) and a short history of the damage
+of the presented frames, one entry per buffer swap. With an unknown
+age, a full damage in that span or more frames than remembered, the
+whole window is drawn as before.
+
+The damage is now needed before drawing, so what draw_cells() computed
+for it moved to damage_prepare_screen(), which the renderer calls first.
+The damage is collected again after drawing as before; should drawing
+ever change it beyond what was redrawn, the whole window is drawn again
+and an error is logged. Scissors used while drawing nest in the one for
+the frame.
+
+damage_tracking no turns this off as well, and KITTY_PARTIAL_REDRAW=no
+turns off only this. The damage log line gains partial_redraws=N.
+
+With a spinner updating one row of a 1200x1300 window 250 times a
+second, GPU busy time of kitty went from 17.0% to 8.1%.
+---
+ kitty/child-monitor.c       | 105 ++++++++++++++++++++++++++-----
+ kitty/damage.c              |  99 +++++++++++++++++++++++++++--
+ kitty/damage.h              |  14 ++++-
+ kitty/fast_data_types.pyi   |   1 +
+ kitty/gl.c                  |  32 +++++++++-
+ kitty/glfw.c                |  12 ++++
+ kitty/options/definition.py |  17 ++---
+ kitty/shaders.c             | 122 ++++++++++++++++++++----------------
+ kitty/state.h               |   9 +++
+ kitty_tests/damage.py       |  23 ++++++-
+ 10 files changed, 349 insertions(+), 85 deletions(-)
+
+diff --git a/kitty/child-monitor.c b/kitty/child-monitor.c
+index 50d284671..0b0976fcc 100644
+--- a/kitty/child-monitor.c
++++ b/kitty/child-monitor.c
+@@ -1301,16 +1301,10 @@ damage_border_sig(
+ }
+ // }}}
+ 
++// Draw the whole OS window into the back buffer
+ static void
+-render_prepared_os_window(
+-    OSWindow *os_window,
+-    unsigned int active_window_id,
+-    color_type active_window_bg,
+-    unsigned int num_visible_windows,
+-    bool all_windows_have_same_bg,
+-    monotonic_t now) {
+-    Tab *tab = os_window->tabs + os_window->active_tab;
+-    const bool borders_were_dirty = tab->border_rects.is_dirty; // cleared during the draw
++draw_os_window(
++    OSWindow *os_window, Tab *tab, color_type active_window_bg, unsigned int num_visible_windows, bool all_windows_have_same_bg, monotonic_t now) {
+     setup_os_window_for_rendering(os_window, tab, NULL, true, now);
+     BorderRects *br = &tab->border_rects;
+     draw_borders(br->vao_idx, br->num_border_rects, br->rect_buf, br->is_dirty, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
+@@ -1336,12 +1330,35 @@ render_prepared_os_window(
+     }
+     draw_rounded_borders(br, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
+     setup_os_window_for_rendering(os_window, tab, active_window, false, now);
+-    // Collect damage before the thumbnail block, which resets the thumbnail
+-    // request that forces full damage below.
+-    DamageList *dl = &os_window->damage.list;
++}
++
++// What draw_os_window() does for the damage of each screen, without drawing:
++// the same screens with the same arguments as its draw_cells() calls.
++static void
++prepare_os_window_damage(OSWindow *os_window, Tab *tab) {
++    if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) damage_prepare_screen(&TD, os_window, true, true, false, NULL);
++    unsigned int num_of_visible_windows = 0;
++    for (unsigned int i = 0; i < tab->num_windows; i++) {
++        if (tab->windows[i].visible) num_of_visible_windows++;
++    }
++    for (unsigned int i = 0; i < tab->num_windows; i++) {
++        Window *w = tab->windows + i;
++        if (w->visible && WD.screen) {
++            damage_prepare_screen(&WD, os_window, i == tab->active_window, false, num_of_visible_windows == 1, w);
++            WindowRenderData *trd = &w->window_title_render_data;
++            if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top)
++                damage_prepare_screen(trd, os_window, i == tab->active_window, true, false, NULL);
++        }
++    }
++}
++
++// The damage of the frame being rendered relative to the last presented one
++static void
++collect_os_window_damage(
++    OSWindow *os_window, Tab *tab, unsigned int active_window_id, bool borders_were_dirty, uint64_t border_sig, DamageList *dl, bool *full_overlay_out,
++    float trail_box[4]) {
+     damage_list_reset(dl, os_window->viewport_width, os_window->viewport_height);
+     const DamageMode dmode = damage_mode();
+-    const uint64_t border_sig = damage_border_sig(os_window, active_window_bg, num_visible_windows, all_windows_have_same_bg);
+     bool full_overlay = false;
+     for (unsigned int i = 0; i < tab->num_windows; i++) {
+         Window *w = tab->windows + i;
+@@ -1350,6 +1367,7 @@ render_prepared_os_window(
+             (OPT(progress_bar) != PROGRESS_BAR_HIDDEN && WD.screen->progress_state != PROGRESS_STATE_UNSET))
+             full_overlay = true;
+     }
++    *full_overlay_out = full_overlay;
+     if (dmode == DAMAGE_MODE_NO) damage_list_full(dl, "disabled");
+     else if (os_window->redraw_count) damage_list_full(dl, "redraw after resize");
+     else if (os_window->live_resize.in_progress) damage_list_full(dl, "resize");
+@@ -1374,7 +1392,7 @@ render_prepared_os_window(
+             if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top) damage_add_screen(dl, trd, NULL, w);
+         }
+     }
+-    float trail_box[4] = {0};
++    memset(trail_box, 0, sizeof(float) * 4);
+     if (OPT(cursor_trail) && tab->cursor_trail.needs_render) trail_box_px(&tab->cursor_trail, os_window, trail_box);
+     if (!dl->full) {
+         const float *was = os_window->damage.trail_box;
+@@ -1383,7 +1401,64 @@ render_prepared_os_window(
+         if (was[2] > was[0]) damage_list_add(dl, (int)was[0], (int)was[1], (int)(was[2] - was[0]) + 1, (int)(was[3] - was[1]) + 1);
+     }
+     if (!dl->full && !dl->count) damage_list_full(dl, "no change detected");
+-    if (dmode == DAMAGE_MODE_LOG) damage_log_frame(dl, now);
++}
++
++// The part of the back buffer that has to be redrawn, when that is known and
++// is not all of it: what changed in this frame plus what changed in the
++// frames presented since the one the back buffer holds.
++static bool
++partial_redraw_bounds(OSWindow *os_window, const DamageList *dl, DamageBounds *ans) {
++    DamageBounds current;
++    damage_list_bounds(dl, &current);
++    if (current.full) return false; // do not ask for the age when it is not needed
++    const int age = back_buffer_age(os_window);
++    return damage_redraw_bounds(dl, os_window->damage.history, os_window->damage.history_count, age, ans);
++}
++
++static void
++render_prepared_os_window(
++    OSWindow *os_window,
++    unsigned int active_window_id,
++    color_type active_window_bg,
++    unsigned int num_visible_windows,
++    bool all_windows_have_same_bg,
++    monotonic_t now) {
++    Tab *tab = os_window->tabs + os_window->active_tab;
++    const bool borders_were_dirty = tab->border_rects.is_dirty; // cleared during the draw
++    DamageList *dl = &os_window->damage.list;
++    const DamageMode dmode = damage_mode();
++    const uint64_t border_sig = damage_border_sig(os_window, active_window_bg, num_visible_windows, all_windows_have_same_bg);
++    bool full_overlay = false;
++    float trail_box[4] = {0};
++    // Without layers nothing clears the back buffer and every draw replaces
++    // what it covers, so drawing can be limited to the part of the back buffer
++    // that is out of date. That needs the damage before drawing.
++    DamageBounds redraw = {.full = true};
++    bool partial_redraw = false;
++    if (!os_window->needs_layers && damage_partial_redraw_enabled()) {
++        prepare_os_window_damage(os_window, tab);
++        collect_os_window_damage(os_window, tab, active_window_id, borders_were_dirty, border_sig, dl, &full_overlay, trail_box);
++        partial_redraw = partial_redraw_bounds(os_window, dl, &redraw);
++    }
++    if (partial_redraw)
++        set_frame_scissor_using_top_left_origin(redraw.x0, redraw.y0, redraw.x1 - redraw.x0, redraw.y1 - redraw.y0, os_window->viewport_height);
++    draw_os_window(os_window, tab, active_window_bg, num_visible_windows, all_windows_have_same_bg, now);
++    if (partial_redraw) clear_frame_scissor();
++    // Collect damage before the thumbnail block, which resets the thumbnail
++    // request that forces full damage below.
++    collect_os_window_damage(os_window, tab, active_window_id, borders_were_dirty, border_sig, dl, &full_overlay, trail_box);
++    if (partial_redraw) {
++        // Drawing must not change the damage. If it did, part of what changed
++        // may not have been drawn, so draw everything.
++        DamageBounds drawn;
++        damage_list_bounds(dl, &drawn);
++        if (!damage_bounds_contain(&redraw, &drawn)) {
++            log_error("The damage of a frame changed while drawing it, redrawing the whole OS window");
++            partial_redraw = false;
++            draw_os_window(os_window, tab, active_window_bg, num_visible_windows, all_windows_have_same_bg, now);
++        }
++    }
++    if (dmode == DAMAGE_MODE_LOG) damage_log_frame(dl, partial_redraw, now);
+     if (global_state.thumbnail_callback.os_window == os_window->id) {
+         thumbnail_callback(os_window);
+         global_state.thumbnail_callback.os_window = 0;
+diff --git a/kitty/damage.c b/kitty/damage.c
+index fd14edfdf..f13392e15 100644
+--- a/kitty/damage.c
++++ b/kitty/damage.c
+@@ -107,6 +107,62 @@ damage_list_area(const DamageList *dl) {
+     return a;
+ }
+ 
++void
++damage_list_bounds(const DamageList *dl, DamageBounds *out) {
++    // An empty list is the whole surface as well: that is what gets presented
++    if (dl->full || !dl->count) { *out = (DamageBounds){.full = true}; return; }
++    DamageBounds b = {.x0 = dl->rects[0].x, .y0 = dl->rects[0].y, .x1 = dl->rects[0].x + dl->rects[0].w, .y1 = dl->rects[0].y + dl->rects[0].h};
++    for (unsigned i = 1; i < dl->count; i++) {
++        const DamageRect *r = dl->rects + i;
++        if (r->x < b.x0) b.x0 = r->x;
++        if (r->y < b.y0) b.y0 = r->y;
++        if (r->x + r->w > b.x1) b.x1 = r->x + r->w;
++        if (r->y + r->h > b.y1) b.y1 = r->y + r->h;
++    }
++    *out = b;
++}
++
++void
++damage_bounds_union(DamageBounds *a, const DamageBounds *b) {
++    if (a->full) return;
++    if (b->full) { *a = (DamageBounds){.full = true}; return; }
++    if (b->x0 < a->x0) a->x0 = b->x0;
++    if (b->y0 < a->y0) a->y0 = b->y0;
++    if (b->x1 > a->x1) a->x1 = b->x1;
++    if (b->y1 > a->y1) a->y1 = b->y1;
++}
++
++bool
++damage_bounds_contain(const DamageBounds *outer, const DamageBounds *inner) {
++    if (outer->full) return true;
++    if (inner->full) return false;
++    return inner->x0 >= outer->x0 && inner->y0 >= outer->y0 && inner->x1 <= outer->x1 && inner->y1 <= outer->y1;
++}
++
++bool
++damage_redraw_bounds(const DamageList *dl, const DamageBounds *history, unsigned history_count, int age, DamageBounds *ans) {
++    // A back buffer of age N holds the frame presented N swaps ago. To bring
++    // it up to date, redraw the damage of the frame being rendered and that of
++    // the N - 1 frames presented after the one it holds: history[0..N-2],
++    // newest first. Age zero means the contents of the back buffer are unknown.
++    damage_list_bounds(dl, ans);
++    if (age < 1 || (unsigned)(age - 1) > history_count) *ans = (DamageBounds){.full = true};
++    for (int i = 0; i < age - 1 && !ans->full; i++) damage_bounds_union(ans, history + i);
++    return !ans->full;
++}
++
++bool
++damage_partial_redraw_enabled(void) {
++    // On whenever damage is tracked. KITTY_PARTIAL_REDRAW=no turns only the
++    // partial redraw off, to tell its bugs from those of damage reporting.
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *e = getenv("KITTY_PARTIAL_REDRAW");
++        enabled = (e && (strcmp(e, "no") == 0 || strcmp(e, "0") == 0)) ? 0 : 1;
++    }
++    return enabled && damage_mode() != DAMAGE_MODE_NO;
++}
++
+ DamageMode
+ damage_mode(void) {
+     static int env_mode = -2;
+@@ -124,18 +180,19 @@ damage_mode(void) {
+ }
+ 
+ void
+-damage_log_frame(const DamageList *dl, monotonic_t now) {
+-    static struct { monotonic_t since; unsigned frames, full_frames, rects; uint64_t area, total; const char *last_reason; } s = {0};
++damage_log_frame(const DamageList *dl, bool partial_redraw, monotonic_t now) {
++    static struct { monotonic_t since; unsigned frames, full_frames, rects, partial; uint64_t area, total; const char *last_reason; } s = {0};
+     if (!s.since) s.since = now;
+     s.frames++;
++    if (partial_redraw) s.partial++;
+     if (dl->full) { s.full_frames++; s.last_reason = dl->full_reason; }
+     s.rects += dl->count;
+     s.area += damage_list_area(dl);
+     s.total += (uint64_t)dl->fb_w * (uint64_t)dl->fb_h;
+     if (now - s.since >= s_to_monotonic_t(1ll)) {
+-        fprintf(stderr, "[damage] frames=%u full=%u (last reason: %s) rects=%u area=%.1f%%\n",
++        fprintf(stderr, "[damage] frames=%u full=%u (last reason: %s) rects=%u area=%.1f%% partial_redraws=%u\n",
+                 s.frames, s.full_frames, s.last_reason ? s.last_reason : "-", s.rects,
+-                s.total ? 100.0 * (double)s.area / (double)s.total : 0.0);
++                s.total ? 100.0 * (double)s.area / (double)s.total : 0.0, s.partial);
+         memset(&s, 0, sizeof(s));
+         s.since = now;
+     }
+@@ -163,6 +220,39 @@ test_damage_list(PyObject *self UNUSED, PyObject *args) {
+     return Py_BuildValue("(OsN)", dl.full ? Py_True : Py_False, dl.full_reason ? dl.full_reason : "", out);
+ }
+ 
++static bool
++list_from_rects(DamageList *dl, int fb_w, int fb_h, PyObject *rects) {
++    damage_list_reset(dl, fb_w, fb_h);
++    if (rects == Py_None) { damage_list_full(dl, "test"); return true; }
++    if (!PyList_Check(rects)) { PyErr_SetString(PyExc_TypeError, "a frame must be a list of rects or None"); return false; }
++    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(rects); i++) {
++        int x, y, w, h;
++        if (!PyArg_ParseTuple(PyList_GET_ITEM(rects, i), "iiii", &x, &y, &w, &h)) return false;
++        damage_list_add(dl, x, y, w, h);
++    }
++    return true;
++}
++
++static PyObject *
++test_damage_redraw_bounds(PyObject *self UNUSED, PyObject *args) {
++    // frames: the damage of the frame being rendered followed by that of the
++    // presented frames, newest first. Each is a list of rects or None for full.
++    int fb_w, fb_h, age; PyObject *frames;
++    if (!PyArg_ParseTuple(args, "iiO!i", &fb_w, &fb_h, &PyList_Type, &frames, &age)) return NULL;
++    if (PyList_GET_SIZE(frames) < 1) { PyErr_SetString(PyExc_ValueError, "need at least the current frame"); return NULL; }
++    DamageList dl, current;
++    DamageBounds history[DAMAGE_HISTORY] = {0};
++    unsigned history_count = 0;
++    if (!list_from_rects(&current, fb_w, fb_h, PyList_GET_ITEM(frames, 0))) return NULL;
++    for (Py_ssize_t i = 1; i < PyList_GET_SIZE(frames) && history_count < DAMAGE_HISTORY; i++) {
++        if (!list_from_rects(&dl, fb_w, fb_h, PyList_GET_ITEM(frames, i))) return NULL;
++        damage_list_bounds(&dl, history + history_count++);
++    }
++    DamageBounds ans;
++    if (!damage_redraw_bounds(&current, history, history_count, age, &ans)) Py_RETURN_NONE;
++    return Py_BuildValue("(iiii)", ans.x0, ans.y0, ans.x1, ans.y1);
++}
++
+ static bool
+ set_rows(DamageRows *dr, PyObject *rows) {
+     for (Py_ssize_t i = 0; i < PyList_GET_SIZE(rows); i++) {
+@@ -199,6 +289,7 @@ test_damage_rows(PyObject *self UNUSED, PyObject *args) {
+ static PyMethodDef module_methods[] = {
+     METHODB(test_damage_list, METH_VARARGS),
+     METHODB(test_damage_rows, METH_VARARGS),
++    METHODB(test_damage_redraw_bounds, METH_VARARGS),
+     {NULL, NULL, 0, NULL}
+ };
+ 
+diff --git a/kitty/damage.h b/kitty/damage.h
+index 01fb7bc6a..9f358e4cf 100644
+--- a/kitty/damage.h
++++ b/kitty/damage.h
+@@ -25,6 +25,13 @@ typedef struct {
+     const char *full_reason;
+ } DamageList;
+ 
++// The bounding box of the damage of one frame, in framebuffer pixels with a
++// top-left origin. full: the whole surface, or unknown.
++typedef struct { bool full; int x0, y0, x1, y1; } DamageBounds;
++// The number of presented frames whose damage is remembered, to redraw only
++// what changed since the frame that the back buffer holds.
++#define DAMAGE_HISTORY 4
++
+ uint64_t damage_hash(const void *data, size_t len);
+ 
+ void damage_rows_resize(DamageRows *dr, unsigned count);
+@@ -38,8 +45,13 @@ void damage_list_reset(DamageList *dl, int fb_w, int fb_h);
+ void damage_list_full(DamageList *dl, const char *reason);
+ void damage_list_add(DamageList *dl, int x, int y, int w, int h);
+ uint64_t damage_list_area(const DamageList *dl);
++void damage_list_bounds(const DamageList *dl, DamageBounds *out);
++void damage_bounds_union(DamageBounds *a, const DamageBounds *b);
++bool damage_bounds_contain(const DamageBounds *outer, const DamageBounds *inner);
++bool damage_redraw_bounds(const DamageList *dl, const DamageBounds *history, unsigned history_count, int age, DamageBounds *ans);
++bool damage_partial_redraw_enabled(void);
+ 
+ extern uint64_t damage_generation;
+ void damage_invalidate_all(void);
+ DamageMode damage_mode(void);
+-void damage_log_frame(const DamageList *dl, monotonic_t now);
++void damage_log_frame(const DamageList *dl, bool partial_redraw, monotonic_t now);
+diff --git a/kitty/fast_data_types.pyi b/kitty/fast_data_types.pyi
+index cebdefb7c..0e6b07ace 100644
+--- a/kitty/fast_data_types.pyi
++++ b/kitty/fast_data_types.pyi
+@@ -1775,3 +1775,4 @@ def set_uint_at_address(address: int, value: int) -> None: ...
+ 
+ def test_damage_list(fb_w: int, fb_h: int, rects: list[tuple[int, int, int, int]]) -> tuple[bool, str, list[tuple[int, int, int, int]]]: ...
+ def test_damage_rows(before: list[bytes | None], after: list[bytes | None]) -> list[int]: ...
++def test_damage_redraw_bounds(fb_w: int, fb_h: int, frames: list[list[tuple[int, int, int, int]] | None], age: int) -> tuple[int, int, int, int] | None: ...
+diff --git a/kitty/gl.c b/kitty/gl.c
+index 0cd240ede..116c0aba5 100644
+--- a/kitty/gl.c
++++ b/kitty/gl.c
+@@ -180,16 +180,42 @@ restore_viewport(void) {
+     glViewport(saved_viewport[0], saved_viewport[1], saved_viewport[2], saved_viewport[3]);
+ }
+ 
++// The frame scissor limits everything drawn in a frame to the part of the
++// back buffer that has to be redrawn. Scissors used while drawing nest in it.
++static struct { bool enabled; GLint left, bottom, right, top; } frame_scissor = {0};
++
++void
++set_frame_scissor_using_top_left_origin(int left, int top, int width, int height, unsigned full_framebuffer_height) {
++    frame_scissor.enabled = true;
++    frame_scissor.left = left; frame_scissor.right = left + width;
++    frame_scissor.bottom = (GLint)full_framebuffer_height - (top + height); frame_scissor.top = frame_scissor.bottom + height;
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(frame_scissor.left, frame_scissor.bottom, width, height);
++}
++
++void
++clear_frame_scissor(void) {
++    frame_scissor.enabled = false;
++    glDisable(GL_SCISSOR_TEST);
++}
++
+ void
+ enable_scissor_using_top_left_origin(Viewport vp, unsigned full_framebuffer_height) {
+     glEnable(GL_SCISSOR_TEST);
+-    GLsizei newy = full_framebuffer_height - (vp.top + vp.height);
+-    glScissor(vp.left, newy, vp.width, vp.height);
++    GLint left = vp.left, bottom = (GLint)full_framebuffer_height - (GLint)(vp.top + vp.height);
++    GLint right = left + (GLint)vp.width, top = bottom + (GLint)vp.height;
++    if (frame_scissor.enabled) {
++        left = MAX(left, frame_scissor.left); bottom = MAX(bottom, frame_scissor.bottom);
++        right = MIN(right, frame_scissor.right); top = MIN(top, frame_scissor.top);
++    }
++    glScissor(left, bottom, MAX(0, right - left), MAX(0, top - bottom));
+ }
+ 
+ void
+ disable_scissor(void) {
+-    glDisable(GL_SCISSOR_TEST);
++    if (frame_scissor.enabled)
++        glScissor(frame_scissor.left, frame_scissor.bottom, frame_scissor.right - frame_scissor.left, frame_scissor.top - frame_scissor.bottom);
++    else glDisable(GL_SCISSOR_TEST);
+ }
+ 
+ static float
+diff --git a/kitty/glfw.c b/kitty/glfw.c
+index 775da8be9..c168d2916 100644
+--- a/kitty/glfw.c
++++ b/kitty/glfw.c
+@@ -3329,10 +3329,22 @@ swap_window_buffers(OSWindow *os_window, const DamageList *damage) {
+         glfwSwapBuffersWithDamage(os_window->handle, rects, (int)damage->count);
+     } else glfwSwapBuffers(os_window->handle);
+     if (!damage) os_window->damage.generation = 0;
++    // Every swap ages the buffers by one, so every swap is remembered
++    DamageBounds *h = os_window->damage.history;
++    memmove(h + 1, h, sizeof(h[0]) * (DAMAGE_HISTORY - 1));
++    if (damage) damage_list_bounds(damage, h);
++    else h[0] = (DamageBounds){.full = true};
++    if (os_window->damage.history_count < DAMAGE_HISTORY) os_window->damage.history_count++;
+     os_window->keep_rendering_till_swap = 0;
+     return true;
+ }
+ 
++int
++back_buffer_age(OSWindow *os_window) {
++    // The context of the OS Window must be current
++    return glfwGetBufferAge(os_window->handle);
++}
++
+ void
+ wakeup_main_loop(void) {
+     glfwPostEmptyEvent();
+diff --git a/kitty/options/definition.py b/kitty/options/definition.py
+index aff782450..fce0b690c 100644
+--- a/kitty/options/definition.py
++++ b/kitty/options/definition.py
+@@ -1577,19 +1577,22 @@
+     choices=('yes', 'no', 'log'),
+     long_text="""
+ Tell the compositor which parts of the window changed in each frame, instead of
+-the whole window. kitty still draws every frame in full; only the hint to the
+-compositor changes, so the compositor can skip recompositing unchanged areas.
++the whole window, so the compositor can skip recompositing unchanged areas.
+ This lowers compositor GPU load for windows that update often, for example
+ progress output or animated TUIs. Only has an effect on Wayland with EGL
+ contexts that support EGL_KHR_swap_buffers_with_damage or
+-EGL_EXT_swap_buffers_with_damage. :code:`no` always reports the whole window
+-(the old behaviour). :code:`log` is like :code:`yes` and also prints a
+-once-per-second summary to stderr: frames, rects, frames with full damage and
+-the last reason, and the damaged share of the window area. To verify, run with
++EGL_EXT_swap_buffers_with_damage. Where EGL_EXT_buffer_age is supported as
++well, kitty also draws only the part of the window that changed, when the
++window is opaque and shows no images, which lowers its own GPU load. :code:`no`
++always draws and reports the whole window (the old behaviour). :code:`log` is
++like :code:`yes` and also prints a once-per-second summary to stderr: frames,
++rects, frames with full damage and the last reason, the damaged share of the
++window area and the number of partially drawn frames. To verify, run with
+ :code:`WAYLAND_DEBUG=client` and look at the :code:`damage_buffer` requests,
+ or use your compositor's damage visualiser. The environment variable
+ :code:`KITTY_DAMAGE` (:code:`yes`, :code:`no` or :code:`log`) overrides this
+-option.
++option. Setting the environment variable :code:`KITTY_PARTIAL_REDRAW` to
++:code:`no` turns off only the partial drawing.
+ """,
+ )
+ egr()  # }}}
+diff --git a/kitty/shaders.c b/kitty/shaders.c
+index e75035416..a9a11be16 100644
+--- a/kitty/shaders.c
++++ b/kitty/shaders.c
+@@ -2590,6 +2590,72 @@ send_cell_data_to_gpu(ssize_t vao_idx, Screen *screen, OSWindow *os_window) {
+     return changed;
+ }
+ 
++static float
++inactive_text_alpha_for(const Screen *screen, bool is_active_window, bool is_tab_bar, bool is_single_window) {
++    // When inactive_text_alpha is negative, its absolute value is used as the
++    // opacity and fading is based only on whether the current window is active.
++    const float inactive_text_alpha = fabsf(OPT(inactive_text_alpha));
++    const bool use_active_window_only = OPT(inactive_text_alpha) < 0.f;
++    return use_active_window_only
++        ? (is_tab_bar || is_active_window ? 1.0f : inactive_text_alpha)
++        : (is_tab_bar || (!is_single_window && is_active_window) || (is_single_window && screen->cursor_render_info.is_focused) ? 1.0f : inactive_text_alpha);
++}
++
++// Compute what the damage of a screen depends on besides its cells, selection
++// and cursor. Called by draw_cells(), and before it by a renderer that needs
++// the damage of a frame before drawing it, with the same arguments.
++void
++damage_prepare_screen(const WindowRenderData *srd, OSWindow *os_window, bool is_active_window, bool is_tab_bar, bool is_single_window, Window *window) {
++    Screen *screen = srd->screen;
++    const float current_inactive_text_alpha = inactive_text_alpha_for(screen, is_active_window, is_tab_bar, is_single_window);
++    const float bg_alpha = effective_os_window_alpha(os_window);
++    // Everything the uniform block derives colours, alpha and row
++    // positions from, except the cursor (damaged as a cell rect in
++    // child-monitor.c). A change repaints the whole kitty window.
++    const ColorProfile *cp = screen->paused_rendering.expires_at ? &screen->paused_rendering.color_profile : screen->color_profile;
++    uint64_t sig = damage_hash(cp->color_table, sizeof(cp->color_table));
++    sig = sig * 31u ^ damage_hash(&cp->configured, sizeof(cp->configured));
++    sig = sig * 31u ^ damage_hash(&cp->overridden, sizeof(cp->overridden));
++    sig = sig * 31u ^ damage_hash(cp->mark_foregrounds, sizeof(cp->mark_foregrounds));
++    sig = sig * 31u ^ damage_hash(cp->mark_backgrounds, sizeof(cp->mark_backgrounds));
++    for (unsigned i = 0; i < arraysz(cp->configured_transparent_colors); i++) {
++        // field by field: the structs have padding bytes
++        const TransparentDynamicColor *t[2] = {&cp->configured_transparent_colors[i], &cp->overriden_transparent_colors[i]};
++        for (unsigned k = 0; k < 2; k++) {
++            uint32_t v[3] = {t[k]->color, 0, t[k]->is_set};
++            memcpy(&v[1], &t[k]->opacity, sizeof(float));
++            sig = sig * 31u ^ damage_hash(v, sizeof(v));
++        }
++    }
++    // alphas, DECSCNM inversion and the pixel scroll row offset (row r is
++    // drawn at a fixed position for a constant offset, so row hashes stay
++    // valid; an offset change moves every row)
++    float vals[3] = {current_inactive_text_alpha, bg_alpha, row_offset_for_screen(screen)};
++    uint32_t flags = screen_invert_colors(screen) ? 1u : 0u;
++    sig = sig * 31u ^ damage_hash(vals, sizeof(vals));
++    sig = sig * 31u ^ damage_hash(&flags, sizeof(flags));
++    sig ^= damage_hash(&screen->cursor_render_info.text_blink_opacity, sizeof(float)) * (screen->sgr_blink_was_used ? 131u : 0u);
++    if (window && has_scrollbar(window, screen)) {
++        // Everything draw_scrollbar() derives its pixels from that is not
++        // covered by a config or layout change. Hashed instead of flagged
++        // as an overlay so a visible, unchanged scrollbar does not damage
++        // its whole window on frames caused by other windows. Showing or
++        // hiding it changes the sig too, as the term appears or goes away.
++        // The geometry comes from the same helper draw_scrollbar() uses: while
++        // rendering is paused it is the pause-time position, not the live one.
++        float geom[2];
++        screen_scrollbar_geometry(screen, &geom[0], &geom[1]);
++        const uint32_t bar[] = {
++            window->scrollbar.is_hovering, scrollbar_color(screen, OPT(scrollbar_handle_color)),
++            scrollbar_color(screen, OPT(scrollbar_track_color))};
++        sig = sig * 31u ^ damage_hash(geom, sizeof(geom));
++        sig = sig * 31u ^ damage_hash(bar, sizeof(bar));
++    }
++    screen->damage_uniform_sig = sig;
++    // These are drawn over the whole window and are not part of the above
++    if (has_hyperlink_target(os_window, window, screen) || has_window_number(window, screen)) screen->damage_overlay_now = true;
++}
++
+ void
+ draw_cells(
+     const WindowRenderData *srd,
+@@ -2603,62 +2669,10 @@ draw_cells(
+     Screen *screen = srd->screen;
+     CELL_BUFFERS;
+     bind_vertex_array(srd->vao_idx);
+-    // When inactive_text_alpha is negative, its absolute value is used as the
+-    // opacity and fading is based only on whether the current window is active.
+-    const float inactive_text_alpha = fabsf(OPT(inactive_text_alpha));
+-    const bool use_active_window_only = OPT(inactive_text_alpha) < 0.f;
+-    float current_inactive_text_alpha =
+-        use_active_window_only
+-            ? (is_tab_bar || is_active_window ? 1.0f : inactive_text_alpha)
+-            : (is_tab_bar || (!is_single_window && is_active_window) || (is_single_window && screen->cursor_render_info.is_focused) ? 1.0f
+-                                                                                                                                    : inactive_text_alpha);
++    float current_inactive_text_alpha = inactive_text_alpha_for(screen, is_active_window, is_tab_bar, is_single_window);
+     float bg_alpha = effective_os_window_alpha(os_window);
+ 
+-    {
+-        // Everything the uniform block derives colours, alpha and row
+-        // positions from, except the cursor (damaged as a cell rect in
+-        // child-monitor.c). A change repaints the whole kitty window.
+-        const ColorProfile *cp = screen->paused_rendering.expires_at ? &screen->paused_rendering.color_profile : screen->color_profile;
+-        uint64_t sig = damage_hash(cp->color_table, sizeof(cp->color_table));
+-        sig = sig * 31u ^ damage_hash(&cp->configured, sizeof(cp->configured));
+-        sig = sig * 31u ^ damage_hash(&cp->overridden, sizeof(cp->overridden));
+-        sig = sig * 31u ^ damage_hash(cp->mark_foregrounds, sizeof(cp->mark_foregrounds));
+-        sig = sig * 31u ^ damage_hash(cp->mark_backgrounds, sizeof(cp->mark_backgrounds));
+-        for (unsigned i = 0; i < arraysz(cp->configured_transparent_colors); i++) {
+-            // field by field: the structs have padding bytes
+-            const TransparentDynamicColor *t[2] = {&cp->configured_transparent_colors[i], &cp->overriden_transparent_colors[i]};
+-            for (unsigned k = 0; k < 2; k++) {
+-                uint32_t v[3] = {t[k]->color, 0, t[k]->is_set};
+-                memcpy(&v[1], &t[k]->opacity, sizeof(float));
+-                sig = sig * 31u ^ damage_hash(v, sizeof(v));
+-            }
+-        }
+-        // alphas, DECSCNM inversion and the pixel scroll row offset (row r is
+-        // drawn at a fixed position for a constant offset, so row hashes stay
+-        // valid; an offset change moves every row)
+-        float vals[3] = {current_inactive_text_alpha, bg_alpha, row_offset_for_screen(screen)};
+-        uint32_t flags = screen_invert_colors(screen) ? 1u : 0u;
+-        sig = sig * 31u ^ damage_hash(vals, sizeof(vals));
+-        sig = sig * 31u ^ damage_hash(&flags, sizeof(flags));
+-        sig ^= damage_hash(&screen->cursor_render_info.text_blink_opacity, sizeof(float)) * (screen->sgr_blink_was_used ? 131u : 0u);
+-        if (window && has_scrollbar(window, screen)) {
+-            // Everything draw_scrollbar() derives its pixels from that is not
+-            // covered by a config or layout change. Hashed instead of flagged
+-            // as an overlay so a visible, unchanged scrollbar does not damage
+-            // its whole window on frames caused by other windows. Showing or
+-            // hiding it changes the sig too, as the term appears or goes away.
+-            // The geometry comes from the same helper draw_scrollbar() uses: while
+-            // rendering is paused it is the pause-time position, not the live one.
+-            float geom[2];
+-            screen_scrollbar_geometry(screen, &geom[0], &geom[1]);
+-            const uint32_t bar[] = {
+-                window->scrollbar.is_hovering, scrollbar_color(screen, OPT(scrollbar_handle_color)),
+-                scrollbar_color(screen, OPT(scrollbar_track_color))};
+-            sig = sig * 31u ^ damage_hash(geom, sizeof(geom));
+-            sig = sig * 31u ^ damage_hash(bar, sizeof(bar));
+-        }
+-        screen->damage_uniform_sig = sig;
+-    }
++    damage_prepare_screen(srd, os_window, is_active_window, is_tab_bar, is_single_window, window);
+     color_type default_bg = cell_update_uniform_block(
+         srd->vao_idx, screen, uniform_buffer, color_table_buffer, &screen->cursor_render_info, os_window, current_inactive_text_alpha, bg_alpha);
+     set_cell_uniforms(screen->reload_all_gpu_data);
+diff --git a/kitty/state.h b/kitty/state.h
+index d078666c0..7b63a8543 100644
+--- a/kitty/state.h
++++ b/kitty/state.h
+@@ -638,6 +638,11 @@ typedef struct OSWindow {
+         bool full_overlay;       // a bell, drag or progress overlay was presented
+         bool custom_shaders;     // custom shaders drew the last presented frame
+         DamageList list;         // scratch for the frame being built
++        // The damage of the last presented frames, newest first. One entry
++        // per buffer swap, so that entry i is the difference between the
++        // frames presented i + 1 and i swaps ago.
++        DamageBounds history[DAMAGE_HISTORY];
++        unsigned history_count;
+     } damage;
+     WindowChromeState last_window_chrome;
+     struct {
+@@ -830,6 +835,7 @@ void bind_shader_globals_to_current_context(void);
+ void upload_gamma_lut(void);
+ bool send_cell_data_to_gpu(ssize_t, Screen *, OSWindow *);
+ void draw_cells(const WindowRenderData *, OSWindow *, bool, bool, bool, Window *, const Window *, monotonic_t);
++void damage_prepare_screen(const WindowRenderData *, OSWindow *, bool, bool, bool, Window *);
+ bool update_cursor_trail(CursorTrail *ct, Window *w, monotonic_t now, OSWindow *os_window);
+ void set_gpu_viewport(unsigned w, unsigned h);
+ void free_texture(uint32_t *);
+@@ -910,6 +916,9 @@ bool custom_shader_needs_render(const ShaderAnimState *before, const ShaderAnimS
+ void map_pointer_position(const OSWindow *os_window, double *x, double *y);
+ void set_os_window_mouse_position(OSWindow *window, double x, double y);
+ bool swap_window_buffers(OSWindow *w, const DamageList *damage);
++int back_buffer_age(OSWindow *w);
++void set_frame_scissor_using_top_left_origin(int left, int top, int width, int height, unsigned full_framebuffer_height);
++void clear_frame_scissor(void);
+ void take_screenshot_of_rectangular_region(OSWindow *os_window, Region region, unsigned char *dst_buf, unsigned *thumb_w, unsigned *thumb_h, bool no_scaling);
+ bool current_framebuffer_is_ok(void);
+ void request_drop_status_update(OSWindow *osw);
+diff --git a/kitty_tests/damage.py b/kitty_tests/damage.py
+index 50808b94a..54ae801bf 100644
+--- a/kitty_tests/damage.py
++++ b/kitty_tests/damage.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python
+ # License: GPLv3
+ 
+-from kitty.fast_data_types import test_damage_list, test_damage_rows
++from kitty.fast_data_types import test_damage_list, test_damage_redraw_bounds, test_damage_rows
+ 
+ from .base import BaseTest
+ 
+@@ -40,6 +40,27 @@ def test_damage_rows_resize_dirties_everything(self):
+     def test_damage_rows_blank(self):
+         self.assertEqual(test_damage_rows([None, b'x'], [None, None]), [1])
+ 
++    def test_damage_redraw_bounds(self):
++        row = lambda y: [(0, y, 800, 20)]
++        b = lambda frames, age: test_damage_redraw_bounds(800, 600, frames, age)
++        # the back buffer holds the previous frame: only the current damage
++        self.assertEqual(b([row(100), row(300)], 1), (0, 100, 800, 120))
++        # older back buffers also need the damage of the frames presented since
++        self.assertEqual(b([row(100), row(300)], 2), (0, 100, 800, 320))
++        self.assertEqual(b([row(100), row(300), row(40)], 2), (0, 100, 800, 320))
++        self.assertEqual(b([row(100), row(300), row(40)], 3), (0, 40, 800, 320))
++        self.assertEqual(b([[(10, 10, 5, 5), (700, 500, 20, 30)]], 1), (10, 10, 720, 530))
++        # unknown contents, not enough history, or a fully damaged frame in between
++        self.assertIsNone(b([row(100), row(300)], 0))
++        self.assertIsNone(b([row(100)], 2))
++        self.assertIsNone(b([row(100), row(300)], 3))
++        self.assertIsNone(b([row(100), None], 2))
++        self.assertEqual(b([row(100), None], 1), (0, 100, 800, 120))
++        self.assertIsNone(b([None, row(300)], 1))
++        self.assertIsNone(b([[], row(300)], 1))
++        # at most the remembered number of frames
++        self.assertIsNone(b([row(0)] + [row(20 * i) for i in range(1, 9)], 9))
++
+     def test_damage_tracking_option(self):
+         from kitty.options.parse import create_result_dict, parse_conf_item
+         for value in ('yes', 'no', 'log'):
+-- 
+2.56.0
+

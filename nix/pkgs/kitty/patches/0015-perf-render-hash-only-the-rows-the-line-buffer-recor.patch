@@ -1,0 +1,604 @@
+From a5fe108dc95056f525eb8b9c445df23c1e881108 Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Mon, 30 Nov 2026 09:49:55 -0800
+Subject: [PATCH 15/15] perf(render): hash only the rows the line buffer
+ records as changed
+
+When the screen is dirty the renderer looked for the rows to upload by
+hashing the GPU cells of every row and comparing with the hash taken at
+the last upload. With one row changing per frame nearly all of that work
+was spent on rows that had not changed.
+
+The line buffer now keeps one byte per row that is set whenever the
+cells of the row may have changed: by every function that hands out the
+cells of a row to code that may write to them, and by those that write
+or move rows (clear, index, reverse index, insert and delete lines, copy
+line). A new line buffer starts with every row set. Only the renderer
+clears a row, after it has hashed or uploaded it. has_dirty_text could
+not serve for this: it means the text needs rendering and is not set
+when cells are erased.
+
+The renderer skips rows that are not recorded as changed, as long as the
+GPU buffer was last filled from the same line buffer at the same scroll
+position. Rows taken from the scrollback are always hashed, as before.
+Recording too much only costs a hash, the comparison of hashes still
+decides what is uploaded.
+
+linebuf_view_line_at() is the accessor for code that only reads cells,
+or that uploads what it changes itself, as rendering does. The cursor
+code in shaders.c and child-monitor.c uses it, so that drawing the
+cursor does not record its row as changed on every frame, and no longer
+points the shared Line of the line buffer at another row.
+
+Python code can keep the shared Line object and write to its row later.
+While that object is held, and for one more look after it is released,
+every row is hashed. LineBuf.__str__ no longer re-points that object.
+
+Screen.test_cell_change_tracking() exposes the hashes and the recorded
+state for the tests. test_changed_rows_are_recorded applies random
+escape codes and screen calls and fails when a row whose cells differ
+was not recorded.
+
+Spinner on one row of a 74 row window at 145 frames per second: the
+cell data step of a frame takes about 84 microseconds, down from about
+128.
+---
+ kitty/child-monitor.c     |  5 ++-
+ kitty/fast_data_types.pyi |  3 ++
+ kitty/line-buf.c          | 50 +++++++++++++++++++---
+ kitty/line-buf.h          |  7 ++++
+ kitty/lineops.h           |  6 +++
+ kitty/screen.c            | 69 ++++++++++++++++++++++++++-----
+ kitty/screen.h            | 10 ++++-
+ kitty/shaders.c           |  7 ++--
+ kitty_tests/damage.py     | 87 ++++++++++++++++++++++++++++++++++++++-
+ 9 files changed, 220 insertions(+), 24 deletions(-)
+
+diff --git a/kitty/child-monitor.c b/kitty/child-monitor.c
+index 422f516e9..c1293628c 100644
+--- a/kitty/child-monitor.c
++++ b/kitty/child-monitor.c
+@@ -1167,8 +1167,9 @@ damage_cursor_rect(Screen *s, const WindowRenderData *rd, int out[4]) {
+     unsigned ew = 1, eh = 1;
+     if (c->x < s->columns && c->y < s->lines) {
+         LineBuf *lb = s->paused_rendering.expires_at ? s->paused_rendering.linebuf : s->linebuf;
+-        linebuf_init_line(lb, c->y);
+-        const CPUCell *cell = lb->line->cpu_cells + c->x;
++        Line line = {.text_cache = s->text_cache};
++        linebuf_view_line_at(lb, c->y, &line); // only read
++        const CPUCell *cell = line.cpu_cells + c->x;
+         if (cell->is_multicell && cell->x == 0 && cell->y == 0) {
+             ew = MAX(1u, (unsigned)mcd_x_limit(cell));
+             eh = MAX(1u, (unsigned)cell->scale);
+diff --git a/kitty/fast_data_types.pyi b/kitty/fast_data_types.pyi
+index 0e6b07ace..5ecc6cd2b 100644
+--- a/kitty/fast_data_types.pyi
++++ b/kitty/fast_data_types.pyi
+@@ -1285,6 +1285,9 @@ class Screen:
+     def scroll_to_next_mark(self, mark: int = 0, backwards: bool = True) -> bool:
+         pass
+ 
++    def test_cell_change_tracking(self, clear: bool) -> tuple[tuple[int, bool], ...]:
++        pass
++
+     def scroll_to_prompt(self, num_of_prompts: int = -1, scroll_offset: int = 0) -> bool:
+         pass
+ 
+diff --git a/kitty/line-buf.c b/kitty/line-buf.c
+index 5cddb2715..51825a4aa 100644
+--- a/kitty/line-buf.c
++++ b/kitty/line-buf.c
+@@ -24,6 +24,17 @@ gpu_lineptr(LineBuf *linebuf, index_type y) {
+     return linebuf->gpu_cell_buf + y * linebuf->xnum;
+ }
+ 
++static void
++mark_rows_changed(LineBuf *self, index_type first, index_type limit) {
++    if (limit > self->ynum) limit = self->ynum;
++    if (first < limit) memset(self->rows_changed + first, 1, limit - first);
++}
++
++static inline void
++mark_row_changed(LineBuf *self, index_type y) {
++    if (y < self->ynum) self->rows_changed[y] = 1;
++}
++
+ static void
+ clear_chars_to(LineBuf *linebuf, index_type y, char_type ch) {
+     clear_chars_in_line(cpu_lineptr(linebuf, y), gpu_lineptr(linebuf, y), linebuf->xnum, ch);
+@@ -35,6 +46,7 @@ linebuf_clear(LineBuf *self, char_type ch) {
+     zero_at_ptr_count(self->gpu_cell_buf, self->xnum * self->ynum);
+     zero_at_ptr_count(self->line_attrs, self->ynum);
+     for (index_type i = 0; i < self->ynum; i++) self->line_map[i] = i;
++    mark_rows_changed(self, 0, self->ynum);
+     if (ch != 0) {
+         for (index_type i = 0; i < self->ynum; i++) {
+             clear_chars_to(self, i, ch);
+@@ -90,7 +102,7 @@ alloc_linebuf_(PyTypeObject *cls, unsigned int lines, unsigned int columns, Text
+         self->xnum = columns;
+         self->ynum = lines;
+         self->cpu_cell_buf =
+-            PyMem_Calloc(1, area * (sizeof(CPUCell) + sizeof(GPUCell)) + lines * (sizeof(index_type) + sizeof(index_type) + sizeof(LineAttrs)));
++            PyMem_Calloc(1, area * (sizeof(CPUCell) + sizeof(GPUCell)) + lines * (sizeof(index_type) + sizeof(index_type) + sizeof(LineAttrs) + sizeof(uint8_t)));
+         if (!self->cpu_cell_buf) {
+             Py_CLEAR(self);
+             return NULL;
+@@ -101,6 +113,10 @@ alloc_linebuf_(PyTypeObject *cls, unsigned int lines, unsigned int columns, Text
+         self->text_cache = tc_incref(text_cache);
+         self->line = alloc_line(self->text_cache);
+         self->line_attrs = (LineAttrs *)(self->scratch + lines);
++        self->rows_changed = (uint8_t *)(self->line_attrs + lines);
++        // nothing has taken note of the cells yet, this also covers code that
++        // fills the buffers of a new LineBuf directly, as resizing does
++        mark_rows_changed(self, 0, lines);
+         self->line->xnum = columns;
+         for (index_type i = 0; i < lines; i++) {
+             self->line_map[i] = i;
+@@ -133,6 +149,7 @@ dealloc(LineBuf *self) {
+ void
+ linebuf_init_cells(LineBuf *lb, index_type idx, CPUCell **c, GPUCell **g) {
+     const index_type ynum = lb->line_map[idx];
++    mark_row_changed(lb, idx);
+     *c = cpu_lineptr(lb, ynum);
+     *g = gpu_lineptr(lb, ynum);
+ }
+@@ -140,6 +157,7 @@ linebuf_init_cells(LineBuf *lb, index_type idx, CPUCell **c, GPUCell **g) {
+ CPUCell *
+ linebuf_cpu_cells_for_line(LineBuf *lb, index_type idx) {
+     const index_type ynum = lb->line_map[idx];
++    mark_row_changed(lb, idx);
+     return cpu_lineptr(lb, ynum);
+ }
+ 
+@@ -150,13 +168,19 @@ init_line(LineBuf *lb, Line *l, index_type ynum) {
+ }
+ 
+ void
+-linebuf_init_line_at(LineBuf *self, index_type idx, Line *line) {
++linebuf_view_line_at(LineBuf *self, index_type idx, Line *line) {
+     line->ynum = idx;
+     line->xnum = self->xnum;
+     line->attrs = self->line_attrs[idx];
+     init_line(self, line, self->line_map[idx]);
+ }
+ 
++void
++linebuf_init_line_at(LineBuf *self, index_type idx, Line *line) {
++    mark_row_changed(self, idx);
++    linebuf_view_line_at(self, idx, line);
++}
++
+ void
+ linebuf_init_line(LineBuf *self, index_type idx) {
+     linebuf_init_line_at(self, idx, self->line);
+@@ -174,6 +198,7 @@ linebuf_clear_lines(LineBuf *self, const Cursor *cursor, index_type start, index
+     const size_t cpu_stride = sizeof(CPUCell) * self->xnum;
+     memset(lineptr(cpu, start), 0, cpu_stride);
+     const size_t gpu_stride = sizeof(GPUCell) * self->xnum;
++    mark_rows_changed(self, start, MAX(end, start + 1));
+     linebuf_clear_attrs_and_dirty(self, start);
+     for (index_type i = start + 1; i < end; i++) {
+         memset(lineptr(cpu, i), 0, cpu_stride);
+@@ -200,6 +225,7 @@ line(LineBuf *self, PyObject *y) {
+ 
+ CPUCell *
+ linebuf_cpu_cell_at(LineBuf *self, index_type x, index_type y) {
++    mark_row_changed(self, y);
+     return &cpu_lineptr(self, self->line_map[y])[x];
+ }
+ 
+@@ -210,7 +236,10 @@ linebuf_line_ends_with_continuation(LineBuf *self, index_type y) {
+ 
+ void
+ linebuf_set_last_char_as_continuation(LineBuf *self, index_type y, bool continued) {
+-    if (y < self->ynum) { cpu_lineptr(self, self->line_map[y])[self->xnum - 1].next_char_was_wrapped = continued; }
++    if (y < self->ynum) {
++        mark_row_changed(self, y);
++        cpu_lineptr(self, self->line_map[y])[self->xnum - 1].next_char_was_wrapped = continued;
++    }
+ }
+ 
+ 
+@@ -220,6 +249,7 @@ set_attribute(LineBuf *self, PyObject *args) {
+     unsigned int val;
+     char *which;
+     if (!PyArg_ParseTuple(args, "sI", &which, &val)) return NULL;
++    mark_rows_changed(self, 0, self->ynum);
+     for (index_type y = 0; y < self->ynum; y++) {
+         if (!set_named_attribute_on_line(gpu_lineptr(self, y), which, val, self->xnum)) {
+             PyErr_SetString(PyExc_KeyError, "Unknown cell attribute");
+@@ -342,6 +372,7 @@ linebuf_clear_line(LineBuf *self, index_type y, bool clear_attrs) {
+ #error This implementation is incorrect for BLANK_CHAR != 0
+ #endif
+     index_type ym = self->line_map[y];
++    mark_row_changed(self, y);
+     CPUCell *c = cpu_lineptr(self, ym);
+     GPUCell *g = gpu_lineptr(self, ym);
+     zero_at_ptr_count(c, self->xnum);
+@@ -365,6 +396,7 @@ void
+ linebuf_index(LineBuf *self, index_type top, index_type bottom) {
+     if (top >= self->ynum - 1 || bottom >= self->ynum || bottom <= top) return;
+     index_type old_top = self->line_map[top];
++    mark_rows_changed(self, top, bottom + 1);
+     LineAttrs old_attrs = self->line_attrs[top];
+     const index_type num = bottom - top;
+     memmove(self->line_map + top, self->line_map + top + 1, sizeof(self->line_map[0]) * num);
+@@ -386,6 +418,7 @@ void
+ linebuf_reverse_index(LineBuf *self, index_type top, index_type bottom) {
+     if (top >= self->ynum - 1 || bottom >= self->ynum || bottom <= top) return;
+     index_type old_bottom = self->line_map[bottom];
++    mark_rows_changed(self, top, bottom + 1);
+     LineAttrs old_attrs = self->line_attrs[bottom];
+     for (index_type i = bottom; i > top; i--) {
+         self->line_map[i] = self->line_map[i - 1];
+@@ -424,6 +457,7 @@ linebuf_insert_lines(LineBuf *self, unsigned int num, unsigned int y, unsigned i
+     index_type ylimit = bottom + 1;
+     if (ylimit < y || (num = MIN(ylimit - y, num)) < 1) return;
+     const size_t scratch_sz = sizeof(self->scratch[0]) * num;
++    mark_rows_changed(self, y, ylimit);
+     memcpy(self->scratch, self->line_map + ylimit - num, scratch_sz);
+     for (i = ylimit - 1; i >= y + num; i--) {
+         self->line_map[i] = self->line_map[i - num];
+@@ -454,6 +488,7 @@ linebuf_delete_lines(LineBuf *self, index_type num, index_type y, index_type bot
+     num = MIN(bottom + 1 - y, num);
+     if (y >= self->ynum || y > bottom || bottom >= self->ynum || num < 1) return;
+     const size_t scratch_sz = sizeof(self->scratch[0]) * num;
++    mark_rows_changed(self, y, ylimit);
+     memcpy(self->scratch, self->line_map + y, scratch_sz);
+     for (i = y; i < ylimit && i + num < self->ynum; i++) {
+         self->line_map[i] = self->line_map[i + num];
+@@ -479,6 +514,7 @@ delete_lines(LineBuf *self, PyObject *args) {
+ 
+ void
+ linebuf_copy_line_to(LineBuf *self, Line *line, index_type where) {
++    mark_row_changed(self, where);
+     init_line(self, self->line, self->line_map[where]);
+     copy_line(line, self->line);
+     self->line_attrs[where] = line->attrs;
+@@ -547,9 +583,12 @@ __str__(LineBuf *self) {
+     RAII_PyObject(lines, PyTuple_New(self->ynum));
+     RAII_ANSIBuf(buf);
+     if (lines == NULL) return PyErr_NoMemory();
++    // not self->line: pointing that at another row without recording the row
++    // as changed would let a holder of it write to the row unnoticed
++    Line l = {.text_cache = self->text_cache, .xnum = self->xnum};
+     for (index_type i = 0; i < self->ynum; i++) {
+-        init_line(self, self->line, self->line_map[i]);
+-        PyObject *t = line_as_unicode(self->line, false, &buf);
++        init_line(self, &l, self->line_map[i]);
++        PyObject *t = line_as_unicode(&l, false, &buf);
+         if (t == NULL) return NULL;
+         PyTuple_SET_ITEM(lines, i, t);
+     }
+@@ -609,6 +648,7 @@ copy_old(LineBuf *self, PyObject *y) {
+     Line sl = {.text_cache = self->text_cache}, ol = {.text_cache = self->text_cache};
+     sl.xnum = self->xnum;
+     ol.xnum = other->xnum;
++    mark_rows_changed(self, 0, self->ynum);
+ 
+     for (index_type i = 0; i < MIN(self->ynum, other->ynum); i++) {
+         index_type s = self->ynum - 1 - i, o = other->ynum - 1 - i;
+diff --git a/kitty/line-buf.h b/kitty/line-buf.h
+index 5e58c1da2..2eda9710a 100644
+--- a/kitty/line-buf.h
++++ b/kitty/line-buf.h
+@@ -17,6 +17,13 @@ typedef struct {
+     CPUCell *cpu_cell_buf;
+     index_type xnum, ynum, *line_map, *scratch;
+     LineAttrs *line_attrs;
++    // One entry per row. Set whenever the cells of that row may have changed:
++    // by every function that hands out its cells to code that may write to
++    // them, and by those that write or move rows. linebuf_view_line_at() hands
++    // out cells without setting it. Cleared only by the renderer, once it has
++    // taken note of the cells. Unlike has_dirty_text this covers changes that
++    // need no rendering of text, such as erasing cells.
++    uint8_t *rows_changed;
+     Line *line;
+     TextCache *text_cache;
+ } LineBuf;
+diff --git a/kitty/lineops.h b/kitty/lineops.h
+index 4d60730a7..1319acaa5 100644
+--- a/kitty/lineops.h
++++ b/kitty/lineops.h
+@@ -111,6 +111,12 @@ PyObject *line_as_unicode(Line *, bool, ANSIBuf *);
+ 
+ void linebuf_init_line(LineBuf *, index_type);
+ void linebuf_init_line_at(LineBuf *, index_type, Line *);
++// The same as linebuf_init_line_at(), for callers that only read the cells or
++// that deal with what they change in them themselves, as the renderer does.
++// Does not record the row as changed.
++void linebuf_view_line_at(LineBuf *, index_type, Line *);
++static inline bool linebuf_row_changed(const LineBuf *self, index_type y) { return self->rows_changed[y]; }
++static inline void linebuf_clear_row_changed(LineBuf *self, index_type y) { self->rows_changed[y] = 0; }
+ void linebuf_init_cells(LineBuf *lb, index_type ynum, CPUCell **c, GPUCell **g);
+ CPUCell *linebuf_cpu_cells_for_line(LineBuf *lb, index_type idx);
+ void linebuf_clear(LineBuf *, char_type ch);
+diff --git a/kitty/screen.c b/kitty/screen.c
+index 55f0fa871..50fce7378 100644
+--- a/kitty/screen.c
++++ b/kitty/screen.c
+@@ -4306,7 +4306,8 @@ render_line_for_virtual_y(Screen *self, int y, Line *line, index_type *lnum, boo
+     }
+     y -= self->scrolled_by;
+     if (y >= 0 && y < (int)self->lines) {
+-        linebuf_init_line_at(self->linebuf, (index_type)y, line);
++        // rendering is what takes note of changed rows, so it must not record any
++        linebuf_view_line_at(self->linebuf, (index_type)y, line);
+         *lnum = (index_type)y;
+         *is_history = false;
+         return line;
+@@ -4453,11 +4454,13 @@ cell_row_is_dirty(const Screen *self, const Line *linep, index_type lnum, bool c
+ // Find the rows of the GPU cell buffer that have to be uploaded again, when
+ // the buffer is known to hold what was last uploaded: the rows whose line has
+ // to be rendered, and those whose cells do not hash to what the row holds.
+-// The modified state of a line cannot be used for this, erasing cells does
+-// not set it. Returns false when the whole buffer has to be rewritten.
+-// Otherwise the rows are num_rows rows starting at first_row, which may be
+-// none. buffer identifies the GPU buffer and its size. Must be followed by
+-// screen_update_cell_data().
++// Only rows the line buffer records as changed are hashed, as long as the
++// buffer was last filled from the same line buffer at the same scroll
++// position. Rows from the scrollback are always hashed. has_dirty_text cannot
++// be used for this, erasing cells does not set it. Returns false when the
++// whole buffer has to be rewritten. Otherwise the rows are num_rows rows
++// starting at first_row, which may be none. buffer identifies the GPU buffer
++// and its size. Must be followed by screen_update_cell_data().
+ bool
+ screen_cell_data_dirty_rows(Screen *self, bool cursor_has_moved, uint64_t buffer, unsigned *first_row, unsigned *num_rows) {
+ #define CU self->cell_upload
+@@ -4470,11 +4473,27 @@ screen_cell_data_dirty_rows(Screen *self, bool cursor_has_moved, uint64_t buffer
+     const int render_row_offset = pixel_scroll_enabled(self);
+     const size_t row_size = sizeof(GPUCell) * self->columns;
+     unsigned first = render_lines, last = 0;
++    // whether render rows still show the rows of the line buffer they did
++    // when their hashes were taken
++    // Python code that holds the Line of the line buffer can write to its row
++    // at any time, the row is recorded as changed only when the Line is
++    // fetched. So while it is held, and once more after, hash every row.
++    const bool line_held = Py_REFCNT(self->linebuf->line) > 1;
++    const bool same_rows = CU.linebuf == self->linebuf && CU.scrolled_by == self->scrolled_by && !line_held && !CU.line_held;
++    CU.line_held = line_held;
+     Line line = {.text_cache = self->text_cache};
+     for (unsigned int render_row = 0; render_row < render_lines; render_row++) {
++        const int virtual_y = (int)render_row - render_row_offset;
++        if (same_rows && virtual_y >= (int)self->scrolled_by && virtual_y - (int)self->scrolled_by < (int)self->lines) {
++            const index_type y = (index_type)(virtual_y - (int)self->scrolled_by);
++            const LineAttrs attrs = self->linebuf->line_attrs[y];
++            if (!linebuf_row_changed(self->linebuf, y) && !attrs.has_dirty_text && !attrs.has_image_placeholders &&
++                !(cursor_has_moved && (self->cursor->y == y || self->last_rendered.cursor.y == y)))
++                continue; // holds what was uploaded
++        }
+         bool is_history = false;
+         index_type lnum = 0;
+-        const Line *linep = render_line_for_virtual_y(self, (int)render_row - render_row_offset, &line, &lnum, &is_history);
++        const Line *linep = render_line_for_virtual_y(self, virtual_y, &line, &lnum, &is_history);
+         const uint64_t uploaded = self->damage_rows.pending[render_row];
+         const bool dirty = linep ?
+             (linep->attrs.has_image_placeholders || (is_history ? linep->attrs.has_dirty_text : cell_row_is_dirty(self, linep, lnum, cursor_has_moved)) ||
+@@ -4483,12 +4502,14 @@ screen_cell_data_dirty_rows(Screen *self, bool cursor_has_moved, uint64_t buffer
+         if (dirty) {
+             if (render_row < first) first = render_row;
+             last = render_row;
+-        }
++        } else if (linep && !is_history) linebuf_clear_row_changed(self->linebuf, lnum); // hashes to what was uploaded
+     }
+-    if (first > last) { *first_row = 0; *num_rows = 0; return true; }
+     // Rewriting the whole buffer lets the driver hand out fresh storage, which
+     // is cheaper than updating most of it in place
+-    if ((last - first + 1) * 2 > render_lines) return false;
++    if (first <= last && (last - first + 1) * 2 > render_lines) return false;
++    // every row now either holds what was uploaded or is about to be written
++    CU.linebuf = self->linebuf; CU.scrolled_by = self->scrolled_by;
++    if (first > last) { *first_row = 0; *num_rows = 0; return true; }
+     *first_row = first; *num_rows = last - first + 1;
+     return true;
+ }
+@@ -4572,6 +4593,7 @@ screen_update_cell_data(
+         }
+         update_line_data(linep, dest_row, address);
+         damage_rows_set(&self->damage_rows, render_row, linep->gpu_cells, linep->xnum * sizeof(GPUCell));
++        if (!is_history) linebuf_clear_row_changed(self->linebuf, lnum);
+     }
+     if (is_overlay_active && self->overlay_line.ynum + self->scrolled_by < self->lines) {
+         self->damage_full = true;
+@@ -4585,6 +4607,7 @@ screen_update_cell_data(
+         // With an overlay the buffer does not hold the cells of the line it is drawn over
+         CU.valid = !is_overlay_active;
+         CU.buffer = buffer; CU.columns = self->columns;
++        CU.linebuf = self->linebuf; CU.scrolled_by = self->scrolled_by;
+     }
+ #undef CU
+ }
+@@ -7392,6 +7415,30 @@ scroll_to_next_mark(Screen *self, PyObject *args) {
+     Py_RETURN_FALSE;
+ }
+ 
++static PyObject *
++test_cell_change_tracking(Screen *self, PyObject *clear) {
++    // For every row of the current line buffer: a hash of the cells that are
++    // uploaded to the GPU, and whether the row is recorded as changed. Reading
++    // them records nothing. With clear set all rows are then recorded as
++    // unchanged, as rendering them does. The GPU cell buffer is then written in
++    // full the next time, as it was not updated here.
++    RAII_PyObject(ans, PyTuple_New(self->lines));
++    if (!ans) return NULL;
++    const int do_clear = PyObject_IsTrue(clear);
++    if (do_clear < 0) return NULL;
++    if (do_clear) self->cell_upload.valid = false;
++    Line line = {.text_cache = self->text_cache};
++    for (index_type y = 0; y < self->lines; y++) {
++        linebuf_view_line_at(self->linebuf, y, &line);
++        PyObject *t = Py_BuildValue(
++            "KO", (unsigned long long)damage_hash(line.gpu_cells, sizeof(GPUCell) * self->columns), linebuf_row_changed(self->linebuf, y) ? Py_True : Py_False);
++        if (!t) return NULL;
++        PyTuple_SET_ITEM(ans, y, t);
++        if (do_clear) linebuf_clear_row_changed(self->linebuf, y);
++    }
++    return Py_NewRef(ans);
++}
++
+ static PyObject *
+ marked_cells(Screen *self, PyObject *o UNUSED) {
+     RAII_PyObject(ans, PyList_New(0));
+@@ -7908,7 +7955,7 @@ static PyMethodDef methods[] = {
+                         MND(pause_rendering, METH_VARARGS) MND(hyperlink_at, METH_VARARGS) MND(toggle_alt_screen, METH_NOARGS) MND(reset_callbacks, METH_NOARGS)
+                             MND(paste, METH_O) MND(paste_bytes, METH_O) MND(focus_changed, METH_O) MND(has_focus, METH_NOARGS)
+                                 MND(has_activity_since_last_focus, METH_NOARGS) MND(copy_colors_from, METH_O) MND(set_marker, METH_VARARGS)
+-                                    MND(marked_cells, METH_NOARGS) MND(scroll_to_next_mark, METH_VARARGS) MND(update_only_line_graphics_data, METH_NOARGS)
++                                    MND(marked_cells, METH_NOARGS) MND(test_cell_change_tracking, METH_O) MND(scroll_to_next_mark, METH_VARARGS) MND(update_only_line_graphics_data, METH_NOARGS)
+                                         MND(bell, METH_NOARGS) MND(current_selections, METH_NOARGS) MND(update_graphics_layers, METH_NOARGS)
+                                             MND(rendered_scroll_state, METH_NOARGS) MND(scrollbar_geometry, METH_NOARGS) MND(has_scrollbar, METH_O)
+                                                 MND(is_selection_dirty,
+diff --git a/kitty/screen.h b/kitty/screen.h
+index 872e04811..484469951 100644
+--- a/kitty/screen.h
++++ b/kitty/screen.h
+@@ -171,10 +171,16 @@ typedef struct {
+     // Whether the GPU cell buffer holds, row for row, the cells that the
+     // pending hashes in damage_rows are of, so that only rows with another
+     // hash have to be uploaded. buffer and columns are what that is true for.
++    // linebuf and scrolled_by are what the rows were taken from, while those
++    // are the same the rows the line buffer records as changed are the only
++    // ones that can differ. line_held is whether Python code held the Line of
++    // the line buffer the last time rows were looked for, see
++    // screen_cell_data_dirty_rows().
+     struct {
+         uint64_t buffer;
+-        unsigned columns;
+-        bool valid;
++        const LineBuf *linebuf;
++        unsigned columns, scrolled_by;
++        bool valid, line_held;
+     } cell_upload;
+     // The progress bar: a signature of what it shows and the framebuffer px
+     // rect {x, y, w, h} of its track, zero when there is none (set in shaders.c)
+diff --git a/kitty/shaders.c b/kitty/shaders.c
+index 825bb2f02..22a423f97 100644
+--- a/kitty/shaders.c
++++ b/kitty/shaders.c
+@@ -1225,7 +1225,7 @@ cell_update_uniform_block(
+     }
+     rd->use_cell_for_selection_bg = IS_SPECIAL_COLOR(highlight_bg) ? 1. : 0.;
+     // Cursor position
+-    Line *line_for_cursor = NULL, overlay_line_for_cursor;
++    Line *line_for_cursor = NULL, overlay_line_for_cursor, live_line_for_cursor = {.text_cache = screen->text_cache};
+     rd->cursor_opacity = MAX(0, MIN(cursor->cursor_opacity, 1));
+     rd->blink_opacity = MAX(0, MIN(cursor->text_blink_opacity, 1));
+     // The extra cursors inherit the colors of the main cursor and, optionally,
+@@ -1248,8 +1248,9 @@ cell_update_uniform_block(
+                 linebuf_init_line(screen->paused_rendering.linebuf, cursor->y);
+                 line_for_cursor = screen->paused_rendering.linebuf->line;
+             } else {
+-                linebuf_init_line(screen->linebuf, cursor->y);
+-                line_for_cursor = screen->linebuf->line;
++                // only read, so the row is not recorded as changed
++                linebuf_view_line_at(screen->linebuf, cursor->y, &live_line_for_cursor);
++                line_for_cursor = &live_line_for_cursor;
+                 if (screen_is_overlay_active(screen) && cursor->y == screen->overlay_line.ynum) {
+                     // The linebuf holds the original line, the pre-edit text is
+                     // drawn over it only in the overlay cells, so use those to size
+diff --git a/kitty_tests/damage.py b/kitty_tests/damage.py
+index 54ae801bf..64fb60781 100644
+--- a/kitty_tests/damage.py
++++ b/kitty_tests/damage.py
+@@ -3,7 +3,7 @@
+ 
+ from kitty.fast_data_types import test_damage_list, test_damage_redraw_bounds, test_damage_rows
+ 
+-from .base import BaseTest
++from .base import BaseTest, parse_bytes
+ 
+ 
+ class TestDamage(BaseTest):
+@@ -69,3 +69,88 @@ def test_damage_tracking_option(self):
+             self.assertEqual(ans['damage_tracking'], value)
+         from kitty.options.types import defaults
+         self.assertEqual(defaults.damage_tracking, 'yes')
++
++    def test_changed_rows_are_recorded(self):
++        # The renderer hashes and uploads only the rows the line buffer records
++        # as changed, so a change that is not recorded leaves stale text on
++        # screen. Apply random edits and check that every row whose cells
++        # differ afterwards was recorded.
++        import random
++
++        def state(s):
++            return (s.is_using_alternate_linebuf(), s.lines, s.columns), s.test_cell_change_tracking(True)
++
++        s = self.create_screen(cols=12, lines=6, scrollback=8)
++        parse_bytes(s, b'abc\r\n\r\n\r\nxyz')
++        state(s)
++        parse_bytes(s, b'\x1b[2K')  # erasing needs no rendering of text
++        rows = s.test_cell_change_tracking(False)
++        self.assertTrue(rows[3][1])
++        self.assertFalse(rows[0][1], 'a row that was not touched is recorded as changed')
++        # the rows of a new line buffer hold nothing that was rendered, even
++        # when it ends up with the size, and the address, of an earlier one
++        state(s)
++        s.resize(s.lines, s.columns + 1)
++        self.assertTrue(all(changed for _, changed in s.test_cell_change_tracking(False)))
++        s.resize(s.lines, s.columns - 1)
++        self.assertTrue(all(changed for _, changed in s.test_cell_change_tracking(False)))
++
++        text = ('a', 'Z', ' ', '~', 'hello', '\u4e2d', '\u4e2d\u6587', 'e\u0301', '\U0001f600', 'x' * 30, '\t', '\r', '\n', '\r\n', '\x08', '\x1bM', '\x1bD',
++                '\x1bE', '\x1b#8', '\x1b7', '\x1b8', '\x1bc', '\x1b[!p', '\x1b]66;s=2;AB\x07', '\x1b]66;s=3:w=1;q\x07', '\x1b]66;n=1:d=2;pq\x07',
++                '\x1b]8;;http://example.com\x07link\x1b]8;;\x07', '\x1b]133;A\x07$ ', '\x1b]133;C\x07')
++        modes = ('4', '?5', '?6', '?7', '?47', '?1047', '?1049', '?25')
++
++        def op(r, s, history):
++            def n(limit=8):
++                return r.randint(0, limit)
++
++            k = r.randint(0, 12)
++            if k < 4:
++                return r.choice(text)
++            if k == 4:
++                return f'\x1b[{n()};{n(14)}H'
++            if k == 5:
++                return f'\x1b[{n()}{r.choice("ABCDEFGd`aeIZ")}'
++            if k == 6:
++                return f'\x1b[{r.choice(("", "?"))}{r.choice((0, 1, 2, 3, 22))}{r.choice("JK")}'
++            if k == 7:
++                return f'\x1b[{n()}{r.choice(("@", "P", "X", "L", "M", "S", "T", "+T", "b"))}'
++            if k == 8:
++                return f'\x1b[{n()};{n()}r' if r.random() < 0.7 else '\x1b[r'
++            if k == 9:
++                return f'\x1b[{r.choice((0, 1, 3, 4, 7, 9, 31, 42, 38, 48))}{r.choice(("", ";5;3", ";2;1;2;3"))}m'
++            if k == 10:
++                return f'\x1b[{r.choice(modes)}{r.choice("hl")}'
++            if k == 11:
++                t, le = n(), n(14)
++                return f'\x1b[{t};{le};{t + n(4)};{le + n(6)}{r.choice((";1;7", ";0", ";4;31"))}$r'
++            c = r.randint(0, 4)
++            if c == 0:
++                call = 'resize', r.randint(2, 9), r.randint(2, 16)
++            elif c == 1:
++                call = 'scroll', r.choice((-1, 1, -100, 100)), r.random() < 0.5
++            elif c == 2:
++                call = ('clear_scrollback',)
++            elif c == 3:
++                call = ('reset',)
++            else:
++                call = 'erase_in_display', r.choice((0, 1, 2, 3, 22)), r.random() < 0.5
++            getattr(s, call[0])(*call[1:])
++            history.append(call)
++            return ''
++
++        for seed in range(40):
++            r = random.Random(seed)
++            s = self.create_screen(cols=r.randint(3, 14), lines=r.randint(2, 8), scrollback=r.choice((0, 6, 40)))
++            key, rows = state(s)
++            history = []
++            for _ in range(400):
++                data = ''.join(op(r, s, history) for _ in range(r.randint(1, 3)))
++                history.append(data)
++                parse_bytes(s, data.encode('utf-8'))
++                nkey, nrows = state(s)
++                if nkey == key:
++                    for y, (before, after) in enumerate(zip(rows, nrows)):
++                        if before[0] != after[0] and not after[1]:
++                            self.fail(f'seed {seed}: row {y} changed without being recorded, after {history[-6:]!r}')
++                key, rows = nkey, nrows
+-- 
+2.56.0
+

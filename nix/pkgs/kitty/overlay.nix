@@ -1,4 +1,4 @@
-# kitty with eight local patches, none of them upstream yet:
+# kitty with sixteen local patches, none of them upstream yet:
 #
 #   0001-0003  partial damage: kitty tells the compositor which rows changed
 #              instead of damaging the whole surface on every frame, which
@@ -15,7 +15,16 @@
 #              hovers.
 #   0007       the scrollbar is drawn without the layers texture, so an
 #              always-visible scrollbar costs no extra GPU time.
-#   0008       removed working directory: a launch with no explicit directory
+#   0008-0009  the UI drawn over the cells and the cursor trail are drawn
+#              without the layers texture as well.
+#   0010       rows are hashed with XXH3.
+#   0011-0012  glfwGetBufferAge, and with it a redraw of only the part of
+#              the window that changed.
+#   0013       a progress bar damages only its track.
+#   0014-0015  only the rows of cells that changed are uploaded to the GPU,
+#              and only the rows the line buffer records as changed are
+#              hashed to find them.
+#   0016       removed working directory: a launch with no explicit directory
 #              reads kitty's own working directory in Child.__init__. If that
 #              directory was removed after kitty started, the lookup raised
 #              FileNotFoundError and every such launch failed. The patch
@@ -53,7 +62,15 @@ in {
         ./patches/0005-fix-render-wait-for-the-rest-of-the-drag-scroll-inte.patch
         ./patches/0006-fix-screen-do-not-repaint-when-the-mouse-moves-withi.patch
         ./patches/0007-perf-render-draw-the-scrollbar-without-the-layers-te.patch
-        ./patches/0008-fix-launch-when-kitty-s-working-directory-was-removed.patch
+        ./patches/0008-perf-render-draw-the-UI-over-the-cells-without-the-l.patch
+        ./patches/0009-perf-render-draw-the-cursor-trail-without-the-layers.patch
+        ./patches/0010-perf-damage-hash-rows-with-XXH3.patch
+        ./patches/0011-feat-glfw-add-glfwGetBufferAge.patch
+        ./patches/0012-perf-render-redraw-only-the-part-of-the-window-that-.patch
+        ./patches/0013-perf-damage-damage-only-the-track-of-the-progress-ba.patch
+        ./patches/0014-perf-render-upload-only-the-rows-of-cells-that-chang.patch
+        ./patches/0015-perf-render-hash-only-the-rows-the-line-buffer-recor.patch
+        ./patches/0016-fix-launch-when-kitty-s-working-directory-was-removed.patch
       ];
     # The vendored Go modules are a fixed-output derivation of their own:
     # go.mod differs from the kitty in nixpkgs, so nixpkgs' vendorHash does not
@@ -66,7 +83,7 @@ in {
         inherit (source) src;
         vendorHash = lib.fileContents ./go-modules.hash;
       }).goModules;
-    # Patch 0008 can apply and compile yet never fire, so run the installed
+    # Patch 0016 can apply and compile yet never fire, so run the installed
     # Child from a working directory that no longer exists. nixpkgs' Python
     # builder runs kitty's test suite as the install check and calls this hook
     # at its end, so the suite still runs and the kitty under test is the

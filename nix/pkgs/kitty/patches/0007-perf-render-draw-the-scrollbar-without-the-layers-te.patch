@@ -1,7 +1,7 @@
 From 8d728f90911036ccd6cb3ee2e6205ba2232e02d4 Mon Sep 17 00:00:00 2001
 From: Michael Pacheco <git@michaelpacheco.org>
 Date: Sun, 29 Nov 2026 11:28:40 -0800
-Subject: [PATCH 7/7] perf(render): draw the scrollbar without the layers
+Subject: [PATCH 07/15] perf(render): draw the scrollbar without the layers
  texture
 
 A visible scrollbar made the whole OS window render via the
@@ -47,3 +47,6 @@ index 64fedebe5..47d5bfcdc 100644
  }
  
  static void
+-- 
+2.56.0
+
