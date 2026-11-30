@@ -1,15 +1,15 @@
 name: "Build + bump kitty"
 
-# Builds the patched kitty (nix/pkgs/kitty: a pinned source plus four local
-# patches) for x86_64-linux and aarch64-linux, one job per architecture, in
-# parallel. The build includes kitty's own test suite and the install check
-# for the removed-working-directory patch.
+# Builds the patched kitty (nix/pkgs/kitty: the latest stable release plus
+# eight local patches) for x86_64-linux and aarch64-linux, one job per
+# architecture, in parallel. The build includes kitty's own test suite and the
+# install check for the removed-working-directory patch.
 #
-# Each job first re-runs nvfetcher. While nix/pkgs/kitty/nvfetcher.toml pins a
-# commit (src.manual) that changes nothing and this is a plain build check.
-# Once the config tracks the latest release it is also the bump: the new
-# source is built on both architectures, and the regenerated _sources and Go
-# modules hash are committed only if BOTH builds pass.
+# Each job first re-runs nvfetcher, so this is also the bump: a new release
+# is built on both architectures, and the regenerated _sources and Go modules
+# hash are committed only if BOTH builds pass. With no new release (or with
+# nix/pkgs/kitty/nvfetcher.toml holding a commit through src.manual) nvfetcher
+# changes nothing and this is a plain build check.
 #
 # Separate from the other bump workflows and from the CI gate: kitty is a
 # heavy from-source build, and a failure here fails only this workflow.
@@ -25,7 +25,7 @@ on:
     paths:
       - "nix/pkgs/kitty/**"
       - ".github/workflows/update-kitty.yml"
-  # A rebased patch or a moved pin is built on both architectures before it
+  # A rebased patch or a changed source is built on both architectures before it
   # merges. Nothing is committed from a pull request (see `commit`).
   pull_request:
     branches: [main, master]

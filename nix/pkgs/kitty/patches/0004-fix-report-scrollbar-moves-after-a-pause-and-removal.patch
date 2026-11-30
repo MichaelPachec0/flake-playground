@@ -1,0 +1,59 @@
+From d9851028f2512e29534eb00dad9ecd40ba08c02f Mon Sep 17 00:00:00 2001
+From: rebase <rebase@localhost>
+Date: Sun, 29 Nov 2026 05:01:21 -0800
+Subject: [PATCH 4/7] fix: report scrollbar moves after a pause and removal of
+ the last image
+
+Two cases where a changed frame was presented without damage covering
+the change, found by reading back every frame and comparing it with the
+damage sent to the compositor.
+
+The scrollbar hash read the live scroll position and scrollback size.
+Since 0.51 the scrollbar is drawn from the values captured when
+synchronized output paused rendering, so a thumb that moved during the
+pause was redrawn at unpause with no damage. The hash now uses the
+geometry from screen_scrollbar_geometry(), the helper the drawing uses.
+
+grman_update_layers() returns false when no image is left to draw, so
+the frame that removes the last image, for example with clear after
+kitten icat, did not damage the window. The layers toggle hid this when
+the render path switched in the same frame, but not while layers stay
+on, as with cursor_trail. The window is now damaged when the number of
+drawn images changes.
+---
+ kitty/shaders.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/kitty/shaders.c b/kitty/shaders.c
+index 3777070c1..64fedebe5 100644
+--- a/kitty/shaders.c
++++ b/kitty/shaders.c
+@@ -1432,7 +1432,11 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
+         screen->paused_rendering.cell_data_updated = true;
+     } else {
+         if (screen->reload_all_gpu_data || screen_resized || screen_is_selection_dirty(screen)) update_selection_data;
++        const size_t images_before = screen->grman ? grman_render_data(screen->grman).count : 0;
+         if (screen_update_graphics_layers(screen)) { changed = true; screen->damage_full = true; }
++        // grman_update_layers() returns false when no image is left to draw,
++        // so the frame that removes the last one is only seen in the count
++        else if (screen->grman && grman_render_data(screen->grman).count != images_before) screen->damage_full = true;
+         // An image frame change uploads a texture without dirtying the layers
+         if (screen->grman && grman_take_damage_dirty(screen->grman)) screen->damage_full = true;
+     }
+@@ -2626,9 +2630,14 @@ draw_cells(
+             // as an overlay so a visible, unchanged scrollbar does not damage
+             // its whole window on frames caused by other windows. Showing or
+             // hiding it changes the sig too, as the term appears or goes away.
++            // The geometry comes from the same helper draw_scrollbar() uses: while
++            // rendering is paused it is the pause-time position, not the live one.
++            float geom[2];
++            screen_scrollbar_geometry(screen, &geom[0], &geom[1]);
+             const uint32_t bar[] = {
+-                window->scrollbar.is_hovering, screen->lines, screen->historybuf->count, screen->scrolled_by, screen->pixel_scroll_offset_y,
+-                scrollbar_color(screen, OPT(scrollbar_handle_color)), scrollbar_color(screen, OPT(scrollbar_track_color))};
++                window->scrollbar.is_hovering, scrollbar_color(screen, OPT(scrollbar_handle_color)),
++                scrollbar_color(screen, OPT(scrollbar_track_color))};
++            sig = sig * 31u ^ damage_hash(geom, sizeof(geom));
+             sig = sig * 31u ^ damage_hash(bar, sizeof(bar));
+         }
+         screen->damage_uniform_sig = sig;

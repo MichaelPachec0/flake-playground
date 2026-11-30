@@ -1,0 +1,112 @@
+From 7b9a42c5cbe15df273306ca99bdead5ed0b55eb8 Mon Sep 17 00:00:00 2001
+From: Michael Pacheco <git@michaelpacheco.org>
+Date: Sun, 29 Nov 2026 11:28:39 -0800
+Subject: [PATCH 6/7] fix(screen): do not repaint when the mouse moves within a
+ hovered URL
+
+screen_detect_url() runs on every mouse motion event. It cleared the URL
+ranges and created them anew, which reset their last_rendered state, so
+screen_is_selection_dirty() reported a change and the whole window was
+rendered again for every motion event over a URL or hyperlink, although
+the highlighted cells had not changed.
+
+Keep the last_rendered state of the ranges that are the same after
+detection as before it. Ranges that change, appear or disappear are
+still reported as dirty.
+---
+ kitty/screen.c       | 33 +++++++++++++++++++++++++++++++--
+ kitty_tests/mouse.py | 30 ++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/kitty/screen.c b/kitty/screen.c
+index 8c30a654f..a51bd8911 100644
+--- a/kitty/screen.c
++++ b/kitty/screen.c
+@@ -5257,8 +5257,8 @@ detect_url_with_regex(Screen *self, index_type x, index_type y, TextCache *text_
+ #undef DETECT_URL_REGEX_MAX_WRAPPED_LINES
+ // }}}
+ 
+-int
+-screen_detect_url(Screen *screen, unsigned int x, unsigned int y, bool mark) {
++static int
++detect_url_at(Screen *screen, unsigned int x, unsigned int y, bool mark) {
+     bool has_url = false;
+     index_type url_start, url_end = 0;
+     Line *line = screen_visual_line(screen, y);
+@@ -5306,6 +5306,35 @@ screen_detect_url(Screen *screen, unsigned int x, unsigned int y, bool mark) {
+     return has_url ? -1 : 0;
+ }
+ 
++static bool
++is_same_url_range(const Selection *a, const Selection *b) {
++#define EQ(which) (a->which.x == b->which.x && a->which.y == b->which.y && a->which.in_left_half_of_cell == b->which.in_left_half_of_cell)
++    return EQ(start) && EQ(end) && a->start_scrolled_by == b->start_scrolled_by && a->end_scrolled_by == b->end_scrolled_by &&
++           a->is_hyperlink == b->is_hyperlink;
++#undef EQ
++}
++
++int
++screen_detect_url(Screen *screen, unsigned int x, unsigned int y, bool mark) {
++    // Detection marks the URL ranges anew, forgetting what was last rendered
++    // for them. A pointer moving within a URL gives the same ranges for every
++    // motion event, so keep that for the ranges that did not change. Otherwise
++    // the selection data is sent to the GPU and the window redrawn for every
++    // frame in which the pointer moved, with nothing changed on screen.
++    Selection before[16];
++    const size_t num_before = screen->url_ranges.count;
++    const bool saved = num_before > 0 && num_before <= arraysz(before);
++    if (saved) memcpy(before, screen->url_ranges.items, num_before * sizeof(before[0]));
++    const int ans = detect_url_at(screen, x, y, mark);
++    if (saved && screen->url_ranges.count == num_before) {
++        for (size_t i = 0; i < num_before; i++) {
++            Selection *r = screen->url_ranges.items + i;
++            if (is_same_url_range(r, before + i)) r->last_rendered = before[i].last_rendered;
++        }
++    }
++    return ans;
++}
++
+ // }}}
+ 
+ // IME Overlay {{{
+diff --git a/kitty_tests/mouse.py b/kitty_tests/mouse.py
+index 6f2a406cf..f89d00f31 100644
+--- a/kitty_tests/mouse.py
++++ b/kitty_tests/mouse.py
+@@ -42,6 +42,36 @@ def send_mouse_event(
+ 
+ 
+ class TestMouse(BaseTest):
++    def test_link_hover_does_not_dirty_selection(self):
++        # Moving the pointer within a URL must not cause the selection data to
++        # be sent to the GPU again, as that redraws the window on every motion event
++        s = self.create_screen(cols=60)
++        s.draw('https://example.invalid/ https://other.invalid/')
++        parse_bytes(s, b'\r\n\x1b]8;;https://example.invalid/\x1b\\hyper\r\nlink\x1b]8;;\x1b\\ x')
++
++        def underlined():
++            return tuple(i for i, cell in enumerate(s.current_selections()) if cell & 2)
++
++        for y, x1, x2, other in ((0, 2, 9, 30), (1, 1, 3, 30)):
++            s.detect_url(x1, y)
++            self.assertTrue(s.is_selection_dirty())
++            first = underlined()
++            self.assertTrue(first)
++            self.assertFalse(s.is_selection_dirty())
++            s.detect_url(x2, y)
++            self.assertFalse(s.is_selection_dirty(), f'moving within the URL on line {y} dirtied the selection')
++            self.ae(underlined(), first)
++            s.detect_url(other, y)
++            self.assertTrue(s.is_selection_dirty())
++            self.assertNotEqual(underlined(), first)
++            # back onto the URL after leaving it
++            s.detect_url(x1, y)
++            self.assertTrue(s.is_selection_dirty())
++            self.ae(underlined(), first)
++        # the second line of the multi line hyperlink
++        s.detect_url(1, 2)
++        self.assertFalse(s.is_selection_dirty())
++
+     def test_link_hover_modifiers(self):
+         s = self.create_screen(cols=60)
+         s.draw('https://example.invalid/')

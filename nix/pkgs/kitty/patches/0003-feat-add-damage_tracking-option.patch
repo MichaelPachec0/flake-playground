@@ -1,7 +1,7 @@
-From 67cd49a2cb3b192a99517a29f8258ab217f83a99 Mon Sep 17 00:00:00 2001
+From 752b29a87667ae19bfaa4d6602f2ee9777b52c94 Mon Sep 17 00:00:00 2001
 From: Michael Pacheco <git@michaelpacheco.org>
 Date: Tue, 3 Nov 2026 06:52:34 -0800
-Subject: [PATCH 3/3] feat: add damage_tracking option
+Subject: [PATCH 3/7] feat: add damage_tracking option
 
 damage_tracking yes|no|log (default yes) controls partial damage reporting.
 no restores full-surface damage on every frame. log adds a once-per-second
@@ -60,7 +60,7 @@ index 2d4623f5e..124d1ca55 100644
  typedef enum { PROGRESS_STATE_UNSET, PROGRESS_STATE_SET, PROGRESS_STATE_ERROR, PROGRESS_STATE_INDETERMINATE, PROGRESS_STATE_PAUSED } ProgressBarState;
  typedef enum { TILING, SCALED, MIRRORED, CLAMPED, CENTER_CLAMPED, CENTER_SCALED } BackgroundImageLayout;
 diff --git a/kitty/options/definition.py b/kitty/options/definition.py
-index f82517150..26589b96d 100644
+index 499f2161a..aff782450 100644
 --- a/kitty/options/definition.py
 +++ b/kitty/options/definition.py
 @@ -1569,6 +1569,29 @@
@@ -196,7 +196,7 @@ index 1493c517b..234ba5c86 100644
      detect_urls: bool = True
      dim_opacity: float = 0.4
 diff --git a/kitty/state.h b/kitty/state.h
-index e2a2e667c..ad732f0a4 100644
+index dca0b24be..d078666c0 100644
 --- a/kitty/state.h
 +++ b/kitty/state.h
 @@ -131,6 +131,7 @@ typedef struct Options {
@@ -224,6 +224,3 @@ index 6b8f8ff4c..50808b94a 100644
 +            self.assertEqual(ans['damage_tracking'], value)
 +        from kitty.options.types import defaults
 +        self.assertEqual(defaults.damage_tracking, 'yes')
--- 
-2.56.0
-
