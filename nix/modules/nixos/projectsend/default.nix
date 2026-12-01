@@ -488,7 +488,10 @@ in {
       after = ["projectsend-env.service" "projectsend-migrate.service"];
       wants = ["projectsend-migrate.service"];
       serviceConfig = {
-        UMask = "0027";
+        # mkForce: the nixpkgs phpfpm module now sets its own UMask ("0007")
+        # for every pool unit, and two plain definitions conflict. Ours must
+        # win, the 0750 directories depend on it.
+        UMask = lib.mkForce "0027";
         LoadCredential = credentials;
         EnvironmentFile = "-${fpmSecretEnv}";
         ExecStartPre = ["${fpmRenderSecrets}"];
