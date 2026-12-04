@@ -8,17 +8,17 @@
 {
   affine-mcp-server = {
     pname = "affine-mcp-server";
-    version = "v3.16.0";
+    version = "v3.17.0";
     src = fetchFromGitHub {
       owner = "DAWNCR0W";
       repo = "affine-mcp-server";
-      rev = "v3.16.0";
+      rev = "v3.17.0";
       fetchSubmodules = false;
-      sha256 = "sha256-hK+pvyczc20Cv8c+zFzK/0o5R10ymw0IqSHACIq6rK0=";
+      sha256 = "sha256-D6WHtoZW2sjmrnOxnmiWKYSwjy1mvthtDishutmwsQg=";
     };
     extract = {
-      "package-lock.json" = ./. + "/sha256-hK+pvyczc20Cv8c+zFzK_0o5R10ymw0IqSHACIq6rK0=/package-lock.json";
-      "package.json" = ./. + "/sha256-hK+pvyczc20Cv8c+zFzK_0o5R10ymw0IqSHACIq6rK0=/package.json";
+      "package-lock.json" = ./. + "/sha256-D6WHtoZW2sjmrnOxnmiWKYSwjy1mvthtDishutmwsQg=/package-lock.json";
+      "package.json" = ./. + "/sha256-D6WHtoZW2sjmrnOxnmiWKYSwjy1mvthtDishutmwsQg=/package.json";
     };
   };
   affine-server = {
@@ -90,17 +90,17 @@
   };
   powertop = {
     pname = "powertop";
-    version = "74ee304268f5d07d2ba54aef71b948edb2730d52";
+    version = "ff1ebb0c5f85c6cada0eae3221ddaf81f2f7c4cb";
     src = fetchgit {
       url = "https://github.com/fenrus75/powertop";
-      rev = "74ee304268f5d07d2ba54aef71b948edb2730d52";
+      rev = "ff1ebb0c5f85c6cada0eae3221ddaf81f2f7c4cb";
       fetchSubmodules = false;
       deepClone = false;
       leaveDotGit = false;
       sparseCheckout = [ ];
-      sha256 = "sha256-Ixdd5OWVSJwhhWViAglwWX3Nx5akozKFzvQxUsFnY9g=";
+      sha256 = "sha256-835KUPjfArQ7lK99UhKelv+TiIT96IDRBy/YyyQtyts=";
     };
-    date = "2026-11-10";
+    date = "2026-12-03";
   };
   workstyle = {
     pname = "workstyle";
