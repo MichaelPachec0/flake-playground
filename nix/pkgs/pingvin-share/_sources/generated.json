@@ -13,12 +13,12 @@
             "name": null,
             "owner": "smp46",
             "repo": "pingvin-share-x",
-            "rev": "v2.2.0",
-            "sha256": "sha256-+Tso9pVcsjrlytGTCoqKKkxDew0VonaoeLgC/Pu6xec=",
+            "rev": "v2.2.1",
+            "sha256": "sha256-rDDKWS6qKVthkq3CoiZjIJOmE72Iy83kEDbHksEs99k=",
             "sparseCheckout": [],
             "type": "github"
         },
-        "version": "v2.2.0"
+        "version": "v2.2.1"
     },
     "pingvin-share-x-beta": {
         "cargoLock": null,
@@ -34,11 +34,11 @@
             "name": null,
             "owner": "smp46",
             "repo": "pingvin-share-x",
-            "rev": "v2.2.0-beta.0",
-            "sha256": "sha256-PiGpYhq/wfcE2BYbFdenhRQXoml3sHUHs3rmFKGOkNI=",
+            "rev": "v2.3.0-beta.0",
+            "sha256": "sha256-UejxeSBUbPe3pcXcHMwPQtkfgH4oZgit+db6oJhMg54=",
             "sparseCheckout": [],
             "type": "github"
         },
-        "version": "v2.2.0-beta.0"
+        "version": "v2.3.0-beta.0"
     }
 }
