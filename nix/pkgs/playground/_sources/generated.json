@@ -3,8 +3,8 @@
         "cargoLock": null,
         "date": null,
         "extract": {
-            "package-lock.json": "sha256-kEBUWI6PydiT2Nc3iCNv9XqvsJ5gV1ajO5WgAbce4mI=/package-lock.json",
-            "package.json": "sha256-kEBUWI6PydiT2Nc3iCNv9XqvsJ5gV1ajO5WgAbce4mI=/package.json"
+            "package-lock.json": "sha256-3NKc7DEYcYrFaRcItG4z2MqULCTdD9Omhy161gDk6d4=/package-lock.json",
+            "package.json": "sha256-3NKc7DEYcYrFaRcItG4z2MqULCTdD9Omhy161gDk6d4=/package.json"
         },
         "name": "affine-mcp-server",
         "passthru": null,
@@ -16,12 +16,12 @@
             "name": null,
             "owner": "DAWNCR0W",
             "repo": "affine-mcp-server",
-            "rev": "v3.17.3",
-            "sha256": "sha256-kEBUWI6PydiT2Nc3iCNv9XqvsJ5gV1ajO5WgAbce4mI=",
+            "rev": "v3.18.0",
+            "sha256": "sha256-3NKc7DEYcYrFaRcItG4z2MqULCTdD9Omhy161gDk6d4=",
             "sparseCheckout": [],
             "type": "github"
         },
-        "version": "v3.17.3"
+        "version": "v3.18.0"
     },
     "affine-server": {
         "cargoLock": null,

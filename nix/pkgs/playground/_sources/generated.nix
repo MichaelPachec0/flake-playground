@@ -8,17 +8,17 @@
 {
   affine-mcp-server = {
     pname = "affine-mcp-server";
-    version = "v3.17.3";
+    version = "v3.18.0";
     src = fetchFromGitHub {
       owner = "DAWNCR0W";
       repo = "affine-mcp-server";
-      rev = "v3.17.3";
+      rev = "v3.18.0";
       fetchSubmodules = false;
-      sha256 = "sha256-kEBUWI6PydiT2Nc3iCNv9XqvsJ5gV1ajO5WgAbce4mI=";
+      sha256 = "sha256-3NKc7DEYcYrFaRcItG4z2MqULCTdD9Omhy161gDk6d4=";
     };
     extract = {
-      "package-lock.json" = ./. + "/sha256-kEBUWI6PydiT2Nc3iCNv9XqvsJ5gV1ajO5WgAbce4mI=/package-lock.json";
-      "package.json" = ./. + "/sha256-kEBUWI6PydiT2Nc3iCNv9XqvsJ5gV1ajO5WgAbce4mI=/package.json";
+      "package-lock.json" = ./. + "/sha256-3NKc7DEYcYrFaRcItG4z2MqULCTdD9Omhy161gDk6d4=/package-lock.json";
+      "package.json" = ./. + "/sha256-3NKc7DEYcYrFaRcItG4z2MqULCTdD9Omhy161gDk6d4=/package.json";
     };
   };
   affine-server = {
