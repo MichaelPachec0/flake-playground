@@ -66,26 +66,26 @@
   };
   freebuff-darwin-arm64 = {
     pname = "freebuff-darwin-arm64";
-    version = "0.2.38";
+    version = "0.2.39";
     src = fetchurl {
-      url = "https://github.com/CodebuffAI/codebuff-community/releases/download/freebuff-v0.2.38/freebuff-darwin-arm64.tar.gz";
-      sha256 = "sha256-5Ub6sl+EWfLX3T+WYW38teq4qHgxT9R3o/wBosfW0j4=";
+      url = "https://github.com/CodebuffAI/codebuff-community/releases/download/freebuff-v0.2.39/freebuff-darwin-arm64.tar.gz";
+      sha256 = "sha256-7L/lpskmNRScS4ahXvihuHKYr0u5+aOvJ1Hc+SjyQvM=";
     };
   };
   freebuff-linux-arm64 = {
     pname = "freebuff-linux-arm64";
-    version = "0.2.38";
+    version = "0.2.39";
     src = fetchurl {
-      url = "https://github.com/CodebuffAI/codebuff-community/releases/download/freebuff-v0.2.38/freebuff-linux-arm64.tar.gz";
-      sha256 = "sha256-zWji5BKVV4pUXNAgQ3+5E8+26arCRzGRVnWZhZObJw8=";
+      url = "https://github.com/CodebuffAI/codebuff-community/releases/download/freebuff-v0.2.39/freebuff-linux-arm64.tar.gz";
+      sha256 = "sha256-gS3Yv3113t6ltmPmCt3IqBYyC+naCF4QbgonIoqL9hw=";
     };
   };
   freebuff-linux-x64 = {
     pname = "freebuff-linux-x64";
-    version = "0.2.38";
+    version = "0.2.39";
     src = fetchurl {
-      url = "https://github.com/CodebuffAI/codebuff-community/releases/download/freebuff-v0.2.38/freebuff-linux-x64.tar.gz";
-      sha256 = "sha256-BxKzZToMBrsL0aqbeN7lGYKimy7dXP8vHBAHzno1XhM=";
+      url = "https://github.com/CodebuffAI/codebuff-community/releases/download/freebuff-v0.2.39/freebuff-linux-x64.tar.gz";
+      sha256 = "sha256-g4SIA1/Jrw/D8DIIjbQzS1oUk+NHYznmwKRF1IgPoW0=";
     };
   };
   powertop = {
