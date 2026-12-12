@@ -292,17 +292,17 @@
   };
   nvimDapReplHighlights = {
     pname = "nvimDapReplHighlights";
-    version = "f31deba47fe3ee6ff8d2f13d9dbd06b2d1ae06b5";
+    version = "393f31b403f276ff7cae2a6a1d6e5a61520197d2";
     src = fetchgit {
       url = "https://github.com/LiadOz/nvim-dap-repl-highlights";
-      rev = "f31deba47fe3ee6ff8d2f13d9dbd06b2d1ae06b5";
+      rev = "393f31b403f276ff7cae2a6a1d6e5a61520197d2";
       fetchSubmodules = false;
       deepClone = false;
       leaveDotGit = false;
       sparseCheckout = [ ];
-      sha256 = "sha256-1QjmDy4v1AvNs5F4V8C3Lu7CVQH+uOV8gU855oz2IjY=";
+      sha256 = "sha256-JUSMqY7jbS5CbX9KsuCnPrYLGgjbZAyaZKqjTmNP0rI=";
     };
-    date = "2025-10-07";
+    date = "2026-12-12";
   };
   nvimEmmet = {
     pname = "nvimEmmet";
