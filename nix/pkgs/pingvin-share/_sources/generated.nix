@@ -8,24 +8,24 @@
 {
   pingvin-share-x = {
     pname = "pingvin-share-x";
-    version = "v2.2.1";
+    version = "v2.3.0";
     src = fetchFromGitHub {
       owner = "smp46";
       repo = "pingvin-share-x";
-      rev = "v2.2.1";
+      rev = "v2.3.0";
       fetchSubmodules = false;
-      sha256 = "sha256-rDDKWS6qKVthkq3CoiZjIJOmE72Iy83kEDbHksEs99k=";
+      sha256 = "sha256-RRa+PmhfOZau8OAZOPRf0FpKthPzGMbDUq1aLMiC4TM=";
     };
   };
   pingvin-share-x-beta = {
     pname = "pingvin-share-x-beta";
-    version = "v2.3.0-beta.0";
+    version = "v2.4.0-beta.0";
     src = fetchFromGitHub {
       owner = "smp46";
       repo = "pingvin-share-x";
-      rev = "v2.3.0-beta.0";
+      rev = "v2.4.0-beta.0";
       fetchSubmodules = false;
-      sha256 = "sha256-UejxeSBUbPe3pcXcHMwPQtkfgH4oZgit+db6oJhMg54=";
+      sha256 = "sha256-tnmUayPlrjl95+HbhZ/lcOcgx3jm6hLdTJ0EEJiaeT0=";
     };
   };
 }
