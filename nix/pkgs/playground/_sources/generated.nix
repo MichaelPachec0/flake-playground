@@ -47,10 +47,10 @@
   };
   electron-mail = {
     pname = "electron-mail";
-    version = "5.3.10";
+    version = "5.3.11";
     src = fetchurl {
-      url = "https://github.com/vladimiry/ElectronMail/releases/download/v5.3.10/electron-mail-5.3.10-linux-x86_64.AppImage";
-      sha256 = "sha256-dzWp1HsFHGurzxqzLcNsUvcSEFcuushcwtUL+ogOoAg=";
+      url = "https://github.com/vladimiry/ElectronMail/releases/download/v5.3.11/electron-mail-5.3.11-linux-x86_64.AppImage";
+      sha256 = "sha256-A4yao3dL7eFwHF+h3M0hFXkAjvNCG/Aw11OofmgvV8U=";
     };
   };
   figmaqml = {
