@@ -13,11 +13,11 @@
             "name": null,
             "owner": "isaacinsoll",
             "repo": "picr",
-            "rev": "1.8.1",
-            "sha256": "sha256-MNBhajd+OuSB9gkjo8kknmYDGDu6CcJZOl4wkurT1vw=",
+            "rev": "1.8.2",
+            "sha256": "sha256-ARNdRg80Lzh8887wDP2WfshMBpOJWsZsSQh5utnYrvU=",
             "sparseCheckout": [],
             "type": "github"
         },
-        "version": "1.8.1"
+        "version": "1.8.2"
     }
 }
