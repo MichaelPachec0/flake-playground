@@ -13,11 +13,11 @@
             "name": null,
             "owner": "diced",
             "repo": "zipline",
-            "rev": "v4.8.4",
-            "sha256": "sha256-eqOtGOlL1L0OyOrOplXM7vZjC+DQVeLnp0UABhOApMc=",
+            "rev": "v4.8.5",
+            "sha256": "sha256-GB8ZegzvwpZ3R45H9u+k0Yvsug4vnveMzEIRgYVwfsc=",
             "sparseCheckout": [],
             "type": "github"
         },
-        "version": "v4.8.4"
+        "version": "v4.8.5"
     }
 }

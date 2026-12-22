@@ -8,13 +8,13 @@
 {
   zipline = {
     pname = "zipline";
-    version = "v4.8.4";
+    version = "v4.8.5";
     src = fetchFromGitHub {
       owner = "diced";
       repo = "zipline";
-      rev = "v4.8.4";
+      rev = "v4.8.5";
       fetchSubmodules = false;
-      sha256 = "sha256-eqOtGOlL1L0OyOrOplXM7vZjC+DQVeLnp0UABhOApMc=";
+      sha256 = "sha256-GB8ZegzvwpZ3R45H9u+k0Yvsug4vnveMzEIRgYVwfsc=";
     };
   };
 }
