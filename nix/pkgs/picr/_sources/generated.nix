@@ -8,13 +8,13 @@
 {
   picr = {
     pname = "picr";
-    version = "1.8.3";
+    version = "1.8.4";
     src = fetchFromGitHub {
       owner = "isaacinsoll";
       repo = "picr";
-      rev = "1.8.3";
+      rev = "1.8.4";
       fetchSubmodules = false;
-      sha256 = "sha256-5m2BwX6yxLqyh/a8SnKHx/QVJg5u9vnjZO8jyOfawg8=";
+      sha256 = "sha256-WZsKJ+3WME5tQSnGahaxisJ1CJRF0HWdiwyTn9ejP4Y=";
     };
   };
 }
