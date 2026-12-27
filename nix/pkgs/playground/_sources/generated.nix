@@ -23,24 +23,24 @@
   };
   affine-server = {
     pname = "affine-server";
-    version = "0.27.4";
+    version = "0.27.5";
     src = dockerTools.pullImage {
       imageName = "ghcr.io/toeverything/affine";
-      imageDigest = "sha256:b649f5ce2384ffdf13c23bccf81d759e15973d59d0b0058af65d895a84373099";
-      sha256 = "sha256-PtBPprgsFmNAiEnYeCNMzYxYYf/WTqY2Vd4oojhRt64=";
-      finalImageTag = "0.27.4";
+      imageDigest = "sha256:972600b96043648d6ddc5587298d18ad020507c969c779475877157567d0c687";
+      sha256 = "sha256-HkTqV04QPh7eA2Gdz70zeGCkiZ3UpYohjBnoL8BCavw=";
+      finalImageTag = "0.27.5";
       os = "linux";
       arch = "amd64";
     };
   };
   affine-server-arm64 = {
     pname = "affine-server-arm64";
-    version = "0.27.4";
+    version = "0.27.5";
     src = dockerTools.pullImage {
       imageName = "ghcr.io/toeverything/affine";
-      imageDigest = "sha256:b649f5ce2384ffdf13c23bccf81d759e15973d59d0b0058af65d895a84373099";
-      sha256 = "sha256-ueQh66W79jggD0+FNJ83gH9gqej7FCkaUHAzdYV0nTI=";
-      finalImageTag = "0.27.4";
+      imageDigest = "sha256:972600b96043648d6ddc5587298d18ad020507c969c779475877157567d0c687";
+      sha256 = "sha256-MoW311yccl3PdxQg1EYAUadD3Gg5CAs35oiiPuMznJM=";
+      finalImageTag = "0.27.5";
       os = "linux";
       arch = "arm64";
     };
